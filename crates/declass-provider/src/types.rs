@@ -286,9 +286,30 @@ pub struct Response {
     pub replay: Option<Replay>,
 }
 
+impl Item {
+    /// Keep one text-only item for an interrupted generation. Neither partial
+    /// calls nor signed/encrypted reasoning can be replayed without the tools'
+    /// corresponding results. Keep positions stable for masking and compaction.
+    pub fn truncated(text: &str) -> Self {
+        Self::Assistant {
+            text: if text.trim().is_empty() {
+                "[response truncated at the output limit]".into()
+            } else {
+                text.to_owned()
+            },
+            reasoning: None,
+            tool_calls: Vec::new(),
+            replay: None,
+        }
+    }
+}
+
 impl Response {
     /// The assistant item to append to the conversation.
     pub fn to_item(&self) -> Item {
+        if self.stop == StopReason::Length {
+            return Item::truncated(&self.text);
+        }
         Item::Assistant {
             text: self.text.clone(),
             reasoning: self.reasoning.clone(),

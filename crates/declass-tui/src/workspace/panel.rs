@@ -73,7 +73,7 @@ pub(super) struct Panel {
     privacy: super::privacy::Privacy,
     session_scroll: usize,
     /// Frontier requests recorded in the transcript (sub-agents' included).
-    recorded_requests: u64,
+    recorded_requests: declass_agent::transcript::RequestCounter,
 }
 
 impl Panel {
@@ -92,7 +92,7 @@ impl Panel {
         self.privacy = Default::default();
         self.audit_len = 0;
         self.session_scroll = 0;
-        self.recorded_requests = 0;
+        self.recorded_requests = Default::default();
         for entry in history {
             self.entry(entry);
         }
@@ -184,7 +184,7 @@ impl Panel {
     /// What a transcript entry adds to the Privacy view.
     pub(super) fn entry(&mut self, e: &Entry) {
         self.privacy.entry(e);
-        self.recorded_requests += entry_requests(e);
+        self.recorded_requests.observe(e);
     }
 
     /// Brings the changed files up to date: now when `force`, else at most
@@ -265,7 +265,7 @@ impl Panel {
             }
             Tab::Session => {
                 let mut live = status.clone();
-                live.requests = live.requests.max(self.recorded_requests);
+                live.requests = live.requests.max(self.recorded_requests.total());
                 draw_session(f, body, &live, &mut self.session_scroll);
             }
         }
@@ -402,16 +402,6 @@ impl Panel {
             }
         }
         f.render_widget(Paragraph::new(lines), area);
-    }
-}
-
-/// Frontier requests a transcript entry records.
-fn entry_requests(e: &Entry) -> u64 {
-    match e {
-        Entry::Usage { .. } => 1,
-        Entry::ReviewUsage { usage } => usage.calls,
-        Entry::Subagent { entry, .. } => entry_requests(entry),
-        _ => 0,
     }
 }
 

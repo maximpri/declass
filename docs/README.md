@@ -11,6 +11,7 @@
 | See actual Declass captures and a recorded task | [Demonstration](launch/DEMO.md) |
 | Compare coding results and measurement limits | [Value evidence](VALUE_EVIDENCE.md) |
 | Understand the evaluation tasks and bounded runs | [Dogfood suite](DOGFOOD_SUITE.md) · [Bounded benchmarks](BOUNDED_BENCHMARKS.md) |
+| Plan stabilization and follow-up work | [Acceptance checks and roadmap](STABILIZATION.md) |
 | Check release readiness or review security assumptions | [Publication readiness](PUBLISH_READINESS.md) · [Security-review brief](SECURITY_REVIEW_BRIEF.md) |
 | Inspect retained artifacts and historical records | [Evidence index](evidence/README.md) |
 | Understand or contribute to the code | [Architecture](../ARCHITECTURE.md) · [Contributing](../CONTRIBUTING.md) |

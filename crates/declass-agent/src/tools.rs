@@ -4,7 +4,7 @@
 
 use crate::journal::WriteJournal;
 use declass_boundary::audit::{AuditEvent, AuditHandle};
-use declass_boundary::model::ToolSpec;
+use declass_boundary::model::{Clock, ToolSpec};
 use declass_boundary::view::{EditView, Presenter, Source};
 use declass_fs::{FsError, Precondition};
 use declass_git::Git;
@@ -175,7 +175,28 @@ pub(crate) fn run_command_description(network: &crate::egress::Network) -> Strin
     command_guidance::description(network)
 }
 
+/// Check again after synchronous local validation, before any side effect.
+pub(crate) fn require_time() -> Result<(), String> {
+    if Clock::current().is_some_and(|clock| clock.stopped()) {
+        return Err("tool stopped before execution".into());
+    }
+    Ok(())
+}
+
 pub async fn dispatch(ctx: &mut Ctx<'_>, name: &str, args: &Map<String, Value>) -> Outcome {
+    let work = Box::pin(dispatch_inner(ctx, name, args));
+    // Commands must observe cancellation themselves to kill and reap their
+    // process group. All other async tools can stop waiting immediately.
+    if matches!(name, "run_command" | "finish" | "edit_protected") {
+        work.await
+    } else {
+        Clock::bounded(work)
+            .await
+            .unwrap_or_else(|| Outcome::Error("tool stopped".into()))
+    }
+}
+
+async fn dispatch_inner(ctx: &mut Ctx<'_>, name: &str, args: &Map<String, Value>) -> Outcome {
     let result = match name {
         "read_file" => read_file(ctx, args),
         "list_files" => list_files(ctx, args),
@@ -642,6 +663,7 @@ fn edit_file(ctx: &mut Ctx<'_>, args: &Map<String, Value>) -> Result<String, Str
     let was_sensitive = presenter.path_sensitive(&rel);
     let updated = presenter.resolve_for_write(&rel, &updated)?;
     let pre = Precondition::Sha256(declass_fs::sha256_hex(&bytes));
+    require_time()?;
     let receipt = ctx
         .journal
         .write(ctx.workspace, &rel, updated.as_bytes(), &pre)
@@ -683,6 +705,7 @@ fn write_file(ctx: &mut Ctx<'_>, args: &Map<String, Value>) -> Result<String, St
     let written = content.len();
     let was_sensitive = ctx.presenter.path_sensitive(&rel);
     let content = ctx.presenter.resolve_for_write(&rel, content)?;
+    require_time()?;
     let receipt = ctx
         .journal
         .write(ctx.workspace, &rel, content.as_bytes(), &Precondition::Any)
@@ -905,6 +928,14 @@ pub(crate) async fn sandboxed(
     let exec = match access {
         Access::SensitiveData => ctx.presenter.detokenize(command),
         _ => command.to_owned(),
+    };
+    let timeout = if let Some(clock) = Clock::current() {
+        if clock.stopped() {
+            return Err("command stopped before launch".into());
+        }
+        timeout.min(clock.remaining())
+    } else {
+        timeout
     };
     let spec = Spec {
         workspace: ctx.workspace.to_path_buf(),
@@ -1406,6 +1437,9 @@ pub(crate) async fn run_checks(ctx: &Ctx<'_>, commands: &[String]) -> (bool, Vec
     let mut report = Vec::new();
     let mut failed = false;
     for check in commands {
+        if require_time().is_err() {
+            return (true, report);
+        }
         match sandboxed(ctx, check, ctx.command_timeout, Access::Checks).await {
             Ok(o) => {
                 let passed = o.exit_code == Some(0) && !o.timed_out;

@@ -418,6 +418,7 @@ const DESCRIBED: &[(&str, &str)] = &[
     ("/plugins", "installed extension packages"),
     ("/command", "use a plugin command"),
     ("/diff", "what changed, against the last commit"),
+    ("/recover", "inspect or resolve conflicted file writes"),
     ("/undo", "revert the file writes of the last turn"),
     ("/stop", "end declass's turn after its current step"),
     ("/image", "attach an image to your next message"),

@@ -90,6 +90,7 @@ async fn approved_plan_executes_checks_and_keeps_private_editor_text_off_outboun
         .with_check(check)
         .wrap(ChatProvider::new(provider, Box::new(frontier.clone())).unwrap());
     let mut cfg = RunConfig::new(ws.clone(), run.clone(), "Plan a repair");
+    cfg.review.enabled = true;
     cfg.sandbox = declass_sandbox::detect().unwrap();
     cfg.checks = vec!["test -f implemented.txt && printf checked > original-check-ran".into()];
     let git = declass_git::Git::locate().unwrap();

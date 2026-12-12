@@ -66,6 +66,19 @@ impl UsageStats {
     }
 }
 
+tokio::task_local! {
+    static RESERVE: Box<dyn Fn() -> Result<(), String> + Send + Sync>;
+}
+
+/// Record each second opinion after eligibility checks, before dispatch.
+/// Standalone scans have no run transcript.
+pub async fn with_reservations<F: std::future::Future>(
+    reserve: impl Fn() -> Result<(), String> + Send + Sync + 'static,
+    work: F,
+) -> F::Output {
+    RESERVE.scope(Box::new(reserve), work).await
+}
+
 /// Fresh-context frontier security opinions. How many it gives is bounded
 /// by the caller (`review.max_frontier_candidates` per finish or scan).
 pub struct SecondReviewer {
@@ -143,6 +156,9 @@ impl SecondReviewer {
             status: declass_provider::types::UsageStatus::Estimated,
             ..Default::default()
         };
+        if let Ok(result) = RESERVE.try_with(|reserve| reserve()) {
+            result?;
+        }
         let start = std::time::Instant::now();
         let response = tokio::time::timeout(
             std::time::Duration::from_secs(120),

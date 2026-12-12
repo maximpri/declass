@@ -22,6 +22,8 @@
 //! content: a request record reaches it as its endpoint, model, digest and
 //! size, without the body.
 
+pub mod settings;
+
 use declass_fs::FsError;
 use declass_fs::host::HostWait;
 use serde::{Deserialize, Serialize};
@@ -176,7 +178,15 @@ pub enum AuditEvent {
     },
     /// `git_commit` recorded a commit in the user's repository: its hash and
     /// the paths it holds, never the message or content.
-    GitCommit { hash: String, paths: Vec<String> },
+    GitCommit {
+        hash: String,
+        paths: Vec<String>,
+        /// Older sessions did not record whether reconciliation succeeded.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        index_updated: Option<bool>,
+    },
+    /// An operator resolved a journal conflict. No file names or contents.
+    RecoveryDecision { operation: u64, restore: bool },
     /// An owner or project setting changed (`declass config set`).
     ConfigChange {
         key: String,
@@ -514,6 +524,7 @@ impl AuditEvent {
             AuditEvent::EditorAttachment { .. } => "editor_attachment",
             AuditEvent::OutboundRefused { .. } => "outbound_refused",
             AuditEvent::GitCommit { .. } => "git_commit",
+            AuditEvent::RecoveryDecision { .. } => "recovery_decision",
             AuditEvent::McpServer { .. } => "mcp_server",
             AuditEvent::McpCall { .. } => "mcp_call",
             AuditEvent::FileWrite { .. } => "file_write",
@@ -1293,14 +1304,23 @@ pub fn record_config_change(
     target: declass_config::Target,
     confirmed: bool,
 ) -> Result<EventRecord, FsError> {
-    AuditLog::open(log)?.event(AuditEvent::ConfigChange {
+    let _lock = settings::lock(log)?;
+    AuditLog::open(log)?.event(config_change(change, target, confirmed))
+}
+
+fn config_change(
+    change: &declass_config::Change,
+    target: declass_config::Target,
+    confirmed: bool,
+) -> AuditEvent {
+    AuditEvent::ConfigChange {
         key: change.key.clone(),
         file: target.as_str().into(),
         old: change.old.to_string(),
         new: change.new.to_string(),
         weakens: change.weakens.clone(),
         confirmed,
-    })
+    }
 }
 
 /// A shared handle to one run's log: the gate appends requests, the agent and
@@ -1347,10 +1367,15 @@ impl AuditHandle {
         self.log().chain_head()
     }
 
+    /// Record an operator decision and let the caller report an audit failure.
+    pub fn try_record(&self, event: AuditEvent) -> Result<(), FsError> {
+        self.log().event(event).map(|_| ())
+    }
+
     /// Appends an event. A failure is reported on stderr and does not stop the
     /// run: events record decisions already enforced elsewhere.
     pub fn record(&self, event: AuditEvent) {
-        if let Err(e) = self.log().event(event) {
+        if let Err(e) = self.try_record(event) {
             eprintln!("warning: audit event not recorded: {e}");
         }
     }

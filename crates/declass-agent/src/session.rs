@@ -16,7 +16,7 @@
 //! `operator_message` event (counts only) before the request that carries it.
 
 use crate::host::HostPolicy;
-use crate::journal::{self, WriteJournal};
+use crate::journal::{Rollback, WriteJournal};
 use crate::prompt::{planning_prompt, session_prompt};
 use crate::run::{
     Conversation, INTERRUPTED, Limits, RunConfig, RunStats, Stop, Terminal, replay, work,
@@ -24,7 +24,7 @@ use crate::run::{
 use crate::transcript::{Entry, Transcript};
 use declass_boundary::GatedFrontier;
 use declass_boundary::audit::AuditEvent;
-use declass_boundary::model::{Item, ToolSpec};
+use declass_boundary::model::{Clock, Item, ToolSpec};
 use declass_boundary::vault::Vault;
 use declass_boundary::view::Presenter;
 use declass_git::Git;
@@ -399,6 +399,7 @@ impl<'a> Session<'a> {
                 classes: HashMap::new(),
                 interactive: true,
                 planning: false,
+                executed: false,
                 steering: Some(steering.clone()),
                 exchange: 0,
                 child: None,
@@ -433,16 +434,8 @@ impl<'a> Session<'a> {
         }
         let entries = Transcript::read(&cfg.run_dir).map_err(|e| e.to_string())?;
         session.configure_planning(planning_from(&entries));
-        if !session.is_planning() {
-            let restored = declass_fs::host::persist(Some(wait.as_ref()), || {
-                WriteJournal::recover(&cfg.run_dir, &cfg.workspace)
-            })
-            .map_err(|e| e.to_string())?;
-            if !restored.is_empty() {
-                eprintln!("rolled back {} interrupted write(s)", restored.len());
-            }
-        }
         session.history = exchanges(&entries);
+        session.worked = Self::worked_in(&entries);
         let mut open_turn = false;
         for e in &entries {
             match e {
@@ -457,8 +450,7 @@ impl<'a> Session<'a> {
                     session.notes.clear();
                     open_turn = true;
                 }
-                Entry::TurnEnd { seconds, end, .. } => {
-                    session.worked += Duration::from_secs_f64(seconds.max(0.0));
+                Entry::TurnEnd { end, .. } => {
                     open_turn = false;
                     if *end == TurnEnd::Interrupted {
                         session.notes.push(interrupted_note());
@@ -489,6 +481,15 @@ impl<'a> Session<'a> {
             crate::subagents::recover(cfg, frontier.audit(), &session.conv.items)
                 .map_err(|e| e.to_string())?;
         }
+        if !session.is_planning() {
+            let restored = declass_fs::host::persist(Some(wait.as_ref()), || {
+                WriteJournal::recover(&cfg.run_dir, &cfg.workspace)
+            })
+            .map_err(|e| e.to_string())?;
+            if !restored.is_empty() {
+                eprintln!("rolled back {} interrupted write(s)", restored.len());
+            }
+        }
         session.stats.wall_seconds = session.worked.as_secs_f64();
         Ok(session)
     }
@@ -496,9 +497,40 @@ impl<'a> Session<'a> {
     /// Read the saved operator choice before constructing optional runtime
     /// services. Sessions from before planning was supported execute normally.
     pub fn persisted_planning(run_dir: &Path) -> Result<bool, String> {
+        Self::persisted_for_setup(run_dir).map(|(planning, _)| planning)
+    }
+
+    /// The operator's saved mode and time already charged to this session.
+    pub fn persisted_for_setup(run_dir: &Path) -> Result<(bool, Duration), String> {
         Transcript::read(run_dir)
-            .map(|entries| planning_from(&entries))
+            .map(|entries| (planning_from(&entries), Self::worked_in(&entries)))
             .map_err(|e| e.to_string())
+    }
+
+    fn worked_in(entries: &[Entry]) -> Duration {
+        entries
+            .iter()
+            .filter_map(|entry| match entry {
+                Entry::TurnEnd { seconds, .. } | Entry::SessionSetup { seconds } => {
+                    Some(Duration::try_from_secs_f64(*seconds).unwrap_or(Duration::MAX))
+                }
+                _ => None,
+            })
+            .fold(Duration::ZERO, Duration::saturating_add)
+    }
+
+    /// Setup is active work even when the operator has yet to send a message.
+    pub fn charge_setup(&mut self, elapsed: Duration) -> Result<(), String> {
+        Transcript::open(&self.cfg.run_dir)
+            .and_then(|t| {
+                t.append(&Entry::SessionSetup {
+                    seconds: elapsed.as_secs_f64(),
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        self.worked = self.worked.saturating_add(elapsed);
+        self.stats.wall_seconds = self.worked.as_secs_f64();
+        Ok(())
     }
 
     pub fn is_planning(&self) -> bool {
@@ -655,6 +687,22 @@ impl<'a> Session<'a> {
         let left = self.limits.working_time.saturating_sub(self.worked);
         let session_bounds_time = left < self.cfg.wall_clock;
         let deadline = started + left.min(self.cfg.wall_clock);
+        // Keep the full tool loop off the stack of terminal and ACP futures.
+        Clock::scope(
+            deadline,
+            self.interrupted.clone(),
+            Box::pin(self.active_turn(message, started, deadline, session_bounds_time)),
+        )
+        .await
+    }
+
+    async fn active_turn(
+        &mut self,
+        message: &str,
+        started: Instant,
+        deadline: Instant,
+        session_bounds_time: bool,
+    ) -> TurnEnd {
         let sent = self.stats.frontier_requests();
         let session_bounds_requests =
             self.limits.frontier_requests < sent + self.cfg.frontier_requests;
@@ -685,7 +733,7 @@ impl<'a> Session<'a> {
         let stop = match self.begin(exchange, message, first, &host) {
             Err(reason) => Err(reason),
             Ok(()) => {
-                let worked = AssertUnwindSafe(work(
+                let worked = AssertUnwindSafe(Box::pin(work(
                     self.cfg,
                     self.frontier,
                     self.presenter,
@@ -695,7 +743,7 @@ impl<'a> Session<'a> {
                     &mut self.stats,
                     &limits,
                     &host,
-                ))
+                )))
                 .catch_unwind()
                 .await;
                 match worked {
@@ -784,6 +832,7 @@ impl<'a> Session<'a> {
         let wait: Arc<dyn declass_fs::host::HostWait> = host.clone();
         // Recovery can change project files, so planning only checks whether
         // it is needed. The operator must leave planning before any rollback.
+        crate::run::drop_unfinished_turn(&mut self.conv.items);
         if self.is_planning() {
             self.ensure_no_pending_recovery()?;
         } else {
@@ -791,16 +840,15 @@ impl<'a> Session<'a> {
                 &self.cfg.run_dir,
                 "new execution turn; prior checks are historical",
             )?;
+            // Preflight all child writes together, including a pending one.
+            if self.stats.subagents.children > 0 {
+                crate::subagents::recover(self.cfg, self.frontier.audit(), &self.conv.items)
+                    .map_err(|e| e.to_string())?;
+            }
             declass_fs::host::persist(Some(wait.as_ref()), || {
                 WriteJournal::recover(&self.cfg.run_dir, &self.cfg.workspace)
             })
             .map_err(|e| e.to_string())?;
-        }
-        crate::run::drop_unfinished_turn(&mut self.conv.items);
-        // A sub-agent of an interrupted turn: ended, its writes rolled back.
-        if self.stats.subagents.children > 0 && !self.is_planning() {
-            crate::subagents::recover(self.cfg, self.frontier.audit(), &self.conv.items)
-                .map_err(|e| e.to_string())?;
         }
         let journal_next = WriteJournal::open_waiting(&self.cfg.run_dir, Some(wait.clone()))
             .map_err(|e| e.to_string())?
@@ -888,25 +936,8 @@ impl<'a> Session<'a> {
         let run_dir = &self.cfg.run_dir;
         let ws = &self.cfg.workspace;
         crate::plan_tools::invalidate(run_dir, "undo may change checked files")?;
-        WriteJournal::recover(run_dir, ws).map_err(|e| e.to_string())?;
-        let files = journal::written_since(run_dir, from);
-        let mut paths = Vec::new();
-        for w in &files {
-            let before = match &w.before {
-                Some(p) => {
-                    Some(std::fs::read(p).map_err(|e| format!("{}: {e}", w.path.display()))?)
-                }
-                None => None,
-            };
-            let now = declass_fs::read_optional(ws, &w.path, 64 * 1024 * 1024)
-                .map_err(|e| format!("{}: {e}", w.path.display()))?;
-            if now == before {
-                continue;
-            }
-            declass_fs::restore(ws, &w.path, before.as_deref())
-                .map_err(|e| format!("{}: {e}", w.path.display()))?;
-            paths.push(w.path.clone());
-        }
+        let paths = WriteJournal::rollback(run_dir, ws, Rollback::Turn { exchange, from })
+            .map_err(|e| e.to_string())?;
         Transcript::open(run_dir)
             .and_then(|t| {
                 t.append(&Entry::Undone {

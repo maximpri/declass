@@ -6,11 +6,9 @@
 
 **Frontier AI coding. Private context stays local.**
 
-Declass is a terminal coding agent where the cloud model never sees your sensitive data. The cloud model writes the code, and a local model on your machine reads that data and answers its questions.
+Declass is a coding agent for your terminal or editor. In hybrid mode, a cloud model edits code and runs tests. A local model reads files you mark sensitive, such as customer records, logs, or a `.env` file.
 
-Most coding agents send everything they read to the cloud, including `.env` files, customer data, and logs. With Declass, when the cloud model needs something from your sensitive data, it has to ask the local model. Declass checks every answer before it leaves, so secrets and raw data stay put.
-
-It still does everything you'd expect from a coding agent, from editing files to running tests to working through tasks end to end. It just does it without handing over the parts of your codebase you can't afford to share.
+The cloud model can ask questions about those files. Declass checks the answers and outgoing requests for known private values, replaces matches with placeholders, and records what went out for you to inspect.
 
 [![Latest release](https://img.shields.io/github/v/release/maximpri/declass?include_prereleases&label=release&color=2ea043)](https://github.com/maximpri/declass/releases/latest)
 [![License: GPL-3.0](https://img.shields.io/badge/license-GPL--3.0-blue)](LICENSE)
@@ -22,17 +20,25 @@ It still does everything you'd expect from a coding agent, from editing files to
 
 </div>
 
-Running everything locally would avoid sending anything, but local models are still well behind the best cloud models at writing code. Declass gives you the cloud model's coding and keeps the private context on your machine, with a record of exactly what was sent.
+For example, the cloud model can fix a billing export using column names and a count of inactive customers. The raw customer rows stay with the local model. Summaries can still reveal information, and detectors can miss unfamiliar formats. [Understand the privacy limits](docs/SECURE_BY_DESIGN.md) before using real data.
 
 ## Install
 
-macOS and Linux, on ARM64 or x86-64:
+On macOS or Linux with ARM64 or x86-64, run the installer in a terminal.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/maximpri/declass/main/install.sh | bash
 ```
 
-This installs `declass` to `~/.local/bin` and adds it to your `PATH` (pass `--no-modify-path` to skip that). No `sudo` or Rust toolchain needed. Releases are signed with the [Declass release key](docs/declass-release.pub). This one-line installer checks checksums, which catch corrupted downloads; to also check the signature, add the key to your allowed signers first ([how](docs/INSTALLATION.md#signed-releases)). For disk images, building from source or verifying signatures, see the [installation guide](docs/INSTALLATION.md).
+The installer puts `declass` in `~/.local/bin` and adds it to your `PATH` unless you pass `--no-modify-path`. It checks downloads against their checksums. To verify the publisher, [configure the Declass release key](docs/INSTALLATION.md#signed-releases) before installing. The [installation guide](docs/INSTALLATION.md) also covers disk images and source builds.
+
+## Upgrading to 0.4.1
+
+- **Check providers.** Run `declass doctor`. If Declass cannot verify a saved key’s destination, use `declass setup` to select the provider and save the key again. Old key files and session history stay in place. [Credential and session upgrades](docs/USAGE.md#upgrade-existing-credentials-and-sessions)
+- **Resume work.** Use `declass --resume` with the original provider settings. If you need a different model or endpoint, start a new session. You can read earlier conversations with `declass history`.
+- **Resolve interrupted edits.** If a file changed after Declass wrote it, use `/recover` in the session or `declass recover RUN_ID` from the terminal to inspect conflicts. Keep the current file with `--keep-current N` or restore its previous state with `--restore N`. Restoring a newly created file removes it. [Recovery guide](docs/OPERATIONS.md#resolve-interrupted-writes)
+
+See the [changelog](CHANGELOG.md) for changes to request limits, review coverage, Git commits and CI reports.
 
 ## See what your agent can read
 
@@ -62,19 +68,19 @@ With Declass in hybrid mode: 3 read only by your local model, 2 with values repl
 
 It reads your files on your machine with Declass's pattern detectors for secrets and personal data, shows counts and never values, and says what Declass would do with each file. It needs no API key or model and sends nothing. It doesn't run Declass's local-model checks, and pattern detectors only find known formats, so a clean report doesn't prove a repository holds nothing private. (Output above is from a small fictional project.)
 
-In CI, `declass exposure --sarif` writes the report for GitHub code scanning, `--fail-on error` fails only for a secret the cloud model would read, and `--history` also reads earlier versions in git history. This repository is also a GitHub Action that runs it: [CI and code scanning](docs/OPERATIONS.md#sarif-for-code-scanning).
+For [CI and GitHub code scanning](docs/OPERATIONS.md#sarif-for-code-scanning), use `declass exposure --sarif --fail-on error`. Add `--history` to include earlier versions in Git. With this threshold, exit code 1 signals a secret in a file the cloud model could read. Exit code 2 means the scan was incomplete, even if it found nothing. Check for unreadable files or Git errors before accepting the report.
 
 ## Quick start
 
-Open a new terminal in your project and run:
+Start a session in your project directory.
 
 ```sh
 declass
 ```
 
-Declass has no default models and sends nothing until you choose them. The first time, it opens a setup screen: it shows the API keys in your environment and the model servers on your machine, you pick the cloud model and the local model (or a server elsewhere on your network), review, and save. `declass setup` opens it again. If you don't have a local model yet, install [Ollama](https://ollama.com) and pull one (for example `ollama pull qwen3:8b`), then run `declass doctor --online` to check its context window is big enough.
+Declass has no default models and sends nothing until you choose them. The first time, it opens a setup screen: it shows which provider keys are available and lists model servers on your machine, you pick the cloud model and the local model (or a server elsewhere on your network), review, and save. `declass setup` opens it again. If you don't have a local model yet, install [Ollama](https://ollama.com) and pull one (for example `ollama pull qwen3:8b`), then run `declass doctor --online` to check its context window is big enough.
 
-No API key? A ChatGPT Plus or Pro plan works instead:
+You can also sign in with a ChatGPT Plus or Pro plan. Run these commands in a terminal before starting your session.
 
 ```sh
 declass login chatgpt                     # sign in with your browser and allow Declass to use your plan
@@ -83,16 +89,16 @@ declass config preset chatgpt --confirm   # send the cloud model's requests thro
 
 Requests go to OpenAI's public API and count against your plan's usage, which you can limit in [ChatGPT settings](https://chatgpt.com/settings/usage). `declass logout chatgpt` signs out.
 
-Then describe the task:
+In the session, describe your task in plain language.
 
 ```text
 the billing export counts inactive customers in active_total, fix it
 ```
 
-To make Declass keep going until your tests pass:
+To have Declass keep working until a check passes or a budget runs out, start a goal from the terminal.
 
 ```sh
-declass --check 'npm test' "fix the failing export tests"
+declass --goal "fix the failing export tests" --check 'npm test'
 ```
 
 ## How it works
@@ -116,7 +122,7 @@ This doesn't make leaks impossible. Declass blocks known private values, and the
   <img src="docs/assets/infographics/declass-modes-light.svg" alt="Hybrid versus local-only: in hybrid the frontier model writes the code and requests are checked and logged; in local-only the local model does everything, with no cloud requests, web tools or command network." width="900">
 </picture>
 
-Hybrid is the default. `declass --mode local-only` keeps everything on your machine, at the cost of coding quality.
+Hybrid is the default. Use `declass --mode local-only` to work without a cloud model. For data to stay on your machine, choose a local model endpoint on that machine. An approved server elsewhere on your network receives the files it reads.
 
 Within a session, the badge in the header shows what Declass will do with your next message:
 
@@ -131,7 +137,7 @@ Within a session, the badge in the header shows what Declass will do with your n
   <img src="docs/assets/infographics/declass-results-light.svg" alt="Benchmark: Declass scored 89.3% on hidden tests versus 96.5% for the same model with no protection; planted secrets were found 0 times in 1,124 Declass requests and 35,809 times in 1,328 unprotected requests." width="900">
 </picture>
 
-I ran nine coding tasks, each containing planted private data (customer records, credentials, logs, proprietary pricing), three times with Declass and three times with the same cloud model and no protection. Hidden tests scored the code. Here is every run:
+I ran nine coding tasks, each containing planted private data (customer records, credentials, logs, proprietary pricing), three times with Declass and three times with the same cloud model and no protection. The chart shows the mean hidden-test score across 27 cases per mode, with equal weight for each case. The benchmark used the October 4 build at `b9eb511d`.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/infographics/declass-results-by-task-dark.svg">
@@ -147,14 +153,15 @@ The privacy check looks for complete planted values (also base64, hex and URL-en
 ```sh
 declass                                 # start a session
 declass "fix the failing export"        # start with a task
-declass --check 'cargo test' "fix it"   # finish only when the check passes
+declass --goal "fix it" --check 'cargo test'  # keep working within budgets
 declass --mode local-only               # use only your local model
 declass --resume                        # continue the last session
 declass run "fix the export"            # run once without a conversation
 declass acp                             # be an editor's agent over ACP (experimental)
 declass exposure                        # show what an agent could send from this repo (offline)
 declass privacy                         # show what's sensitive and where requests go
-declass audit show <run>                # show everything a run sent to the cloud
+declass audit show RUN_ID               # inspect requests sent to the cloud
+declass recover RUN_ID                  # list file conflicts before deciding what to keep
 declass doctor                          # check your setup
 ```
 
@@ -187,7 +194,7 @@ Local: Ollama, LM Studio, llama.cpp, vLLM, oMLX, MLX, Jan, GPT4All, KoboldCpp, L
 
 ## Status
 
-Declass is an early release. It has over 1,300 tests and fuzzing, and its Rust code forbids `unsafe`, but it hasn't had an outside security review. Read [the security design](docs/SECURE_BY_DESIGN.md) before using it with real regulated data.
+Declass is an early release. It has over 1,600 tests and fuzzing, and its Rust code forbids `unsafe`, but it hasn't had an outside security review. Read [the security design](docs/SECURE_BY_DESIGN.md) before using it with real regulated data.
 
 Bug reports and "it didn't work on my setup" reports help the most right now: [open an issue](https://github.com/maximpri/declass/issues). I'll accept code contributions once the contributor agreement is published ([details](CONTRIBUTING.md)). Report vulnerabilities privately through a [security advisory](https://github.com/maximpri/declass/security/advisories/new) ([policy](SECURITY.md)).
 

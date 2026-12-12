@@ -6,8 +6,8 @@
 use crate::config_audit_path;
 use crate::setup::{bootstrap_ports, key_present, model_score};
 use anyhow::Result;
-use declass_boundary::audit::record_config_change;
-use declass_config::{Config, Target};
+use declass_boundary::audit::settings;
+use declass_config::Config;
 use declass_provider::backends::{self, FRONTIER_PRESETS};
 use declass_provider::endpoint::{ApprovedEndpoint, is_loopback_host};
 use declass_provider::{Dialect, Role};
@@ -237,20 +237,91 @@ impl SetupBackend for Backend {
 
     fn save(&self, plan: &Plan) -> Result<Vec<String>, String> {
         let mut cfg = self.cfg.lock().unwrap();
-        // A pasted key goes to the credentials, never to the configuration.
-        let pasted = [
-            ("frontier", plan.cloud.as_ref().and_then(|c| c.key.as_ref())),
-            ("local", plan.local.as_ref().and_then(|c| c.key.as_ref())),
-        ];
-        for (role, key) in pasted {
-            if let Some(KeySource::Pasted(secret)) = key {
-                crate::save_key(role, secret.expose()).map_err(|e| format!("{e:#}"))?;
-            }
-        }
-        let changes =
-            changes(&cfg, plan, &self.listings.lock().unwrap()).map_err(|e| format!("{e:#}"))?;
-        apply(&mut cfg, &changes).map_err(|e| format!("{e:#}"))
+        save_plan(
+            &mut cfg,
+            plan,
+            &self.listings.lock().unwrap(),
+            &config_audit_path(),
+        )
+        .map_err(|e| format!("{e:#}"))
     }
+}
+
+/// Only the final atomic owner file replacement selects the new slots. No
+/// stage overwrites an active key or puts its contents in config or audit.
+fn save_plan(
+    cfg: &mut Config,
+    plan: &Plan,
+    listings: &HashMap<String, serde_json::Value>,
+    audit: &std::path::Path,
+) -> Result<Vec<String>> {
+    let mut changes = changes(cfg, plan, listings)?;
+    let mut staged = Vec::new();
+    for (role, slot_key, url_key, key) in [
+        (
+            "frontier",
+            "frontier.api_key_slot",
+            "frontier.base_url",
+            plan.cloud.as_ref().and_then(|c| c.key.as_ref()),
+        ),
+        (
+            "local",
+            "local.api_key_slot",
+            "local.base_url",
+            plan.local.as_ref().and_then(|c| c.key.as_ref()),
+        ),
+    ] {
+        if let Some(KeySource::Pasted(secret)) = key {
+            let url = changes
+                .iter()
+                .find(|(k, _)| *k == url_key)
+                .and_then(|(_, v)| v.as_str())
+                .ok_or_else(|| anyhow::anyhow!("missing {role} endpoint"))?;
+            let slot = uuid::Uuid::new_v4().simple().to_string();
+            let path = crate::credentials::slot_path(&cfg.owner_path, role, url, &slot)?;
+            let key = secret.expose().trim();
+            anyhow::ensure!(
+                !key.is_empty() && key.len() <= 65536,
+                "invalid {role} key length"
+            );
+            staged.push((path, key));
+            changes.push((slot_key, Value::String(slot)));
+        }
+    }
+    let mut written = Vec::new();
+    let published = settings::commit(cfg, audit, &changes, true, || {
+        for (path, key) in &staged {
+            for dir in path
+                .ancestors()
+                .skip(1)
+                .take(3)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+            {
+                declass_fs::private::ensure_private_dir(dir).map_err(|e| e.to_string())?;
+            }
+            declass_fs::private::write_private(path, key.as_bytes()).map_err(|e| e.to_string())?;
+            written.push(path);
+        }
+        Ok(())
+    });
+    let published = published.map_err(|e| {
+        for path in written {
+            let _ = std::fs::remove_file(path);
+        }
+        anyhow::anyhow!(e)
+    })?;
+    let mut lines = published
+        .changes
+        .into_iter()
+        .filter(|c| !c.key.ends_with(".api_key_slot"))
+        .map(|c| format!("{} = {}", c.key, c.new))
+        .collect::<Vec<_>>();
+    if let Some(warning) = published.warning {
+        lines.insert(0, warning);
+    }
+    Ok(lines)
 }
 
 /// The key itself: a pasted one, the variable `$NAME` names, or (none given)
@@ -343,18 +414,6 @@ fn changes(
         None => out.push(("local.enabled", Value::Boolean(false))),
     }
     Ok(out)
-}
-
-/// Applies `changes` to the owner config, each recorded in the config audit
-/// log; the operator confirmed them on the review screen.
-fn apply(cfg: &mut Config, changes: &[(&str, Value)]) -> Result<Vec<String>> {
-    let mut lines = Vec::new();
-    for (key, new) in changes {
-        let change = cfg.apply(Target::Owner, key, new.clone(), true)?;
-        record_config_change(&config_audit_path(), &change, Target::Owner, true)?;
-        lines.push(format!("{key} = {}", cfg.value(key)?));
-    }
-    Ok(lines)
 }
 
 #[cfg(test)]
@@ -462,6 +521,65 @@ mod tests {
         assert!(!owner_requires_top(&cfg));
         let c = changes(&cfg, &plan, &HashMap::new()).unwrap();
         assert_eq!(get(&c, "clearance.required"), None);
+    }
+
+    #[test]
+    fn provider_rotation_never_retargets_a_running_client_or_leaks_keys() {
+        use declass_provider::saved_key::SavedKey;
+        use declass_tui::setup::{CloudChoice, Secret};
+        let (dir, mut cfg) = config();
+        let audit = dir.path().join("audit.jsonl");
+        let mut plan = Plan {
+            cloud: Some(CloudChoice {
+                provider: "anthropic".into(),
+                label: "Anthropic".into(),
+                model: "claude-x".into(),
+                key: Some(KeySource::Pasted(Secret::new("first-test-secret"))),
+            }),
+            local: None,
+            lift_top: false,
+        };
+        save_plan(&mut cfg, &plan, &HashMap::new(), &audit).unwrap();
+        let original = crate::credentials::saved_key_path(&cfg, "frontier").unwrap();
+        let original = SavedKey::new(original);
+        assert_eq!(original.read().unwrap(), "first-test-secret");
+        let old_url = cfg.str("frontier.base_url").unwrap();
+        let cloud = plan.cloud.as_mut().unwrap();
+        cloud.provider = "openai".into();
+        cloud.key = Some(KeySource::Pasted(Secret::new("second-test-secret")));
+        let lines = save_plan(&mut cfg, &plan, &HashMap::new(), &audit).unwrap();
+        assert_eq!(original.read().unwrap(), "first-test-secret");
+        assert!(crate::credentials::check_frontier(&cfg, &old_url).is_err());
+        assert_eq!(
+            crate::credentials::listing_key(&cfg, "frontier")
+                .unwrap()
+                .unwrap(),
+            "second-test-secret"
+        );
+        for text in [
+            lines.join(" "),
+            std::fs::read_to_string(&audit).unwrap(),
+            std::fs::read_to_string(&cfg.owner_path).unwrap(),
+        ] {
+            assert!(!text.contains("test-secret"));
+        }
+        // A failed later key write leaves the selected slot unchanged.
+        let before = std::fs::read(&cfg.owner_path).unwrap();
+        std::fs::write(dir.path().join("credentials/local"), "occupied").unwrap();
+        plan.local = Some(LocalChoice {
+            base_url: "http://127.0.0.1:8080/v1".into(),
+            model: "local".into(),
+            key: Some(KeySource::Pasted(Secret::new("third-test-secret"))),
+            ..Default::default()
+        });
+        assert!(save_plan(&mut cfg, &plan, &HashMap::new(), &audit).is_err());
+        assert_eq!(std::fs::read(&cfg.owner_path).unwrap(), before);
+        assert_eq!(
+            crate::credentials::listing_key(&cfg, "frontier")
+                .unwrap()
+                .unwrap(),
+            "second-test-secret"
+        );
     }
 
     #[test]

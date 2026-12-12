@@ -1164,6 +1164,8 @@ async fn rename_in(
         edits_total += edits.len();
         plan.push((rel, bytes, updated));
     }
+    // Once the batch starts, finish it or roll back its writes together.
+    crate::tools::require_time()?;
     let mut written: Vec<(PathBuf, Vec<u8>, String)> = Vec::new();
     for (rel, original, updated) in plan {
         let pre = Precondition::Sha256(declass_fs::sha256_hex(&original));

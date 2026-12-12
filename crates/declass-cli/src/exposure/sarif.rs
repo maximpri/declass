@@ -328,7 +328,7 @@ fn log_with(report: &Report, version: &str, max: usize) -> Value {
     if !report.complete {
         notes.push(json!({
             "level": "error",
-            "message": {"text": "The report is incomplete: a limit was reached, or a directory, a name, derived classifications or git history could not be read. Files it did not reach have no results."},
+            "message": {"text": "The report is incomplete: a limit was reached, or a file, a directory, a name, derived classifications or git history could not be read. Files it did not reach have no results."},
         }));
     }
     if !report.detectors_off.is_empty() {
@@ -358,6 +358,7 @@ fn log_with(report: &Report, version: &str, max: usize) -> Value {
             "properties": {
                 "complete": report.complete,
                 "filesScanned": report.files_scanned,
+                "unreadableFiles": report.not_scanned.unreadable,
                 "failOn": report.fail_on,
                 "failing": report.failing,
             },

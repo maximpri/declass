@@ -12,6 +12,7 @@ usage() {
     cat <<'HELP'
 Usage:
   ./cicd.sh check
+  ./cicd.sh qualify   # host gate, fuzz, Linux matrix and unsigned host package
   ./cicd.sh build [--targets host|all|TRIPLE[,TRIPLE...]]
                   [--out DIR] [--cache-dir DIR] [--linux-image IMAGE]
 
@@ -39,6 +40,7 @@ action=${1:---help}
 case "$action" in
     -h|--help) usage; exit 0 ;;
     check) [ $# -eq 0 ] || fail 'check takes no arguments'; exec tools/gate.sh ;;
+    qualify) [ $# -eq 0 ] || fail 'qualify takes no arguments'; exec tools/qualify.sh ;;
     build) ;;
     *) fail "unknown command: $action (use --help)" ;;
 esac

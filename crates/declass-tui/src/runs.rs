@@ -81,7 +81,9 @@ impl SessionState {
     pub fn of(entries: &[Entry]) -> Option<Self> {
         let mut st = SessionState::default();
         let mut session = false;
+        let mut requests = declass_agent::transcript::RequestCounter::default();
         for e in entries {
+            requests.observe(e);
             match e {
                 Entry::TurnStart { exchange, .. } => {
                     session = true;
@@ -94,13 +96,6 @@ impl SessionState {
                     st.working = false;
                     st.asked = matches!(end, TurnEnd::Asked { .. });
                 }
-                Entry::Usage { .. } => st.requests += 1,
-                // Sub-agents' requests are the session's too.
-                Entry::Subagent { entry, .. } => {
-                    if let Entry::Usage { .. } = entry.as_ref() {
-                        st.requests += 1;
-                    }
-                }
                 Entry::End { terminal } => {
                     st.working = false;
                     st.closed = matches!(terminal, declass_agent::Terminal::Completed { .. });
@@ -108,6 +103,7 @@ impl SessionState {
                 _ => {}
             }
         }
+        st.requests = requests.total();
         session.then_some(st)
     }
 }
@@ -351,6 +347,7 @@ fn feeds_from(
     let mut child_turns: std::collections::HashMap<String, usize> = Default::default();
     for e in entries {
         match e {
+            Entry::RequestReserved | Entry::SessionSetup { .. } => {}
             Entry::ReviewUsage { usage } => feed.push(format!("security review: {} frontier opinion(s)", usage.calls)),
             Entry::Start {
                 objective,

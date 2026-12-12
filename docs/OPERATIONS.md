@@ -5,6 +5,32 @@ These commands support local retention review, content-free audit exports and
 health checks for an existing monitoring system. They do not contact a model or
 send telemetry.
 
+## Resolve interrupted writes
+
+An interrupted write or undo can leave a conflict if another program changed a
+file, a permission changed, or a legacy entry lacks a verifiable result. Declass
+checks the affected operations before restoring. Resolve them from the workspace
+with the session closed, or use `/recover` inside the session. Inspection works in
+planning mode. Leave planning with `/plan off` to make a decision.
+
+```sh
+declass recover RUN_ID                   # list operation numbers, paths and reasons
+declass recover RUN_ID --keep-current 3  # keep the file as it is, including absence
+declass recover RUN_ID --restore 5       # restore the earlier contents and permissions
+```
+
+Substitute the numbers from your listing. A restore **removes a file the operation
+created**. Copy any current work you want to retain before choosing it. Old writes
+may have no saved mode. An explicit restore then keeps an existing mode or creates
+an owner-only file. If a backup is missing or damaged, keep the current file and
+recover any needed contents separately.
+
+Choices are saved per operation and checked again if files change. Restoration
+waits for all conflicts to be resolved. Repeat the interrupted action afterward,
+including `/undo` for an interrupted undo. Child writes use the parent run ID.
+The audit event records the operation and choice without file contents. Recovery
+covers file tools. Inspect command edits and Git commits separately.
+
 ## Preview privacy before starting
 
 From the project directory, run:
@@ -99,8 +125,9 @@ private information, and a count is not a measure of sensitivity.
 
 Large repositories are read on every core while one thread lists them, and
 memory holds the files with findings, not the whole tree. The report covers at
-most 1,000,000 entries and 48 directory levels; reaching either, an unreadable
-directory or a non-UTF8 name makes it incomplete.
+most 1,000,000 entries and 48 directory levels. Reaching either limit, an unreadable
+file or directory, or a non-UTF8 name makes it incomplete. Text, JSON and SARIF
+report incomplete coverage and the command exits 2 even with `--fail-on never`.
 
 ### Levels and exit codes
 
@@ -172,7 +199,7 @@ before it runs, then runs `declass exposure --sarif`. Upload the report with
 GitHub's action in the next step:
 
 ```yaml
-- uses: maximpri/declass@v0.4.0
+- uses: maximpri/declass@v0.4.1
   with:
     sarif-file: declass-exposure.sarif
     fail-on: error        # default never: code scanning shows findings, the job passes
@@ -230,7 +257,8 @@ path's earlier versions are withheld, and any other path's are scanned like
 public content, detected values replaced by placeholders. The levels follow:
 history findings for sealed and interface-only paths are notes too. The history
 lines of the report say what applies to each path. Commands cannot read `.git`.
-Objects a partial clone lacks are counted as not read, never fetched. In SARIF,
+A plain folder has no history to scan. A damaged repository, failed Git command
+or missing history object makes the report incomplete. Missing objects are never fetched. In SARIF,
 a history result points at line 1 of the path, since an earlier version's lines
 do not apply to the file now.
 
@@ -238,7 +266,7 @@ do not apply to the file now.
 
 | Data | Location | Control |
 |---|---|---|
-| Raw requests, transcripts, handles, vault and write journal | Workspace `.declass/runs/<run>` | `data.retention_days`, default 14; explicitly remove with `declass purge` |
+| Raw requests, transcripts, handles, vault, review snapshots and write journal | Workspace `.declass/runs/<run>` | `data.retention_days`, default 14; explicitly remove with `declass purge` |
 | Audit requests and security events | Workspace `.declass/audit/<run>.jsonl` | `data.audit_retention_days`, default 90; review with `declass audit retention` |
 | Audit integrity anchors | Owner state directory `audit-anchors/` | Preserve separately from the workspace |
 | Persistent derived-file classifications | Workspace `.declass/derived.json` and `.declass/derived.pending` | Preserved by purge; classification must remain while derived files exist |

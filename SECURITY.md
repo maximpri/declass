@@ -71,6 +71,13 @@ in [the auditor report](docs/evidence/reviews/security-auditor-2026-09-30.md).
   must not silently become another recipient of prompts or credentials. To use an approved model
   gateway, configure it as the endpoint; the local-role trust rules still apply.
 
+- Pasted API keys are stored under the owner credentials directory in separate slots by
+  role and normalized provider URL, including the base path. Owner-selected environment
+  keys are checked against the configured recipient. An endpoint override cannot silently
+  redirect a configured key. Session manifests record credential sources without the
+  secret values. See [upgrade instructions](docs/USAGE.md#upgrade-existing-credentials-and-sessions)
+  for older sessions and unbound key files. Retired key files can remain on disk.
+  Revoke retired keys with the provider and remove unused copies after checking active sessions.
 - A ChatGPT plan sign-in (`declass login chatgpt`) is stored owner-only (`0600` files in a `0700`
   directory, written atomically) under `credentials/chatgpt/` beside the owner config. The
   directory is denied to every sandboxed command, wherever `DECLASS_CONFIG_HOME` puts it. The
@@ -1694,7 +1701,7 @@ deploying what a run produced.**
 
 ## Advisories and fixed leak classes
 
-The table records defect classes fixed before the first public release, with
+The table records defect classes fixed across releases, with
 their root causes and regression coverage. Findings came from code review,
 automated tests, canary measurements and recorded runs. It includes false blocks
 that stopped valid work, as well as disclosure and isolation defects. Known
@@ -1757,6 +1764,7 @@ protection limits remain in this threat model and the
 | DECLASS-2026-052 | A headerless export's first record shown as column names | CWE-200 Exposure of Sensitive Information | A delimited file's first row was taken for a header whenever its cells were distinct and held no number, date or known value. A headerless export whose first record is all names (a user name, a plan, a city, a status) passed, and its values were shown as the column names of the structure view and the task note's outline and copied as the sample's header line. Found by a test written for this review, not observed in a run | A row of names is a header only when it is not one more record: when each of its cells has a kind (`Aa`, `a`, `9-9-9`) its column's other cells have, it is a header only if its names are words the frontier already has. Otherwise the file has no header row: the first record is described and faked like the others. Regression `a_headerless_export_keeps_its_first_record_out_of_the_column_names` |
 | DECLASS-2026-053 | Edit anchors answering guesses about sensitive and protected files | CWE-203 Observable Discrepancy (consequence CWE-202) | `edit_file` matched its anchors against a file's real text, also in a sensitive file it may edit: an edit of `.env` whose anchor was a guess (`DB_PASSWORD=q`, with the same new text, so nothing changed) succeeded only when the guess was right, and a scripted frontier read the first four characters of the database password in about 60 edits, with no budget and only `file_write` events to show. A data file answered the same way, and protected source too (a matching anchor was refused as protected, another as not found). A second review found the view's last line, shown without the line break `read_file` shows after it, answering whether the file ends with one. Found by a privacy scenario written for this review, not observed in a run | Anchors in a sensitive `KEY=value` file are found in the view `read_file` showed (`Presenter::edit_view`: the file cut into pieces, each the text shown and the text of the file it stands for), never in the file; an anchor holding a value fails as any anchor the view lacks, with the same message; it takes a placeholder or a line shown with values withheld whole, and the edit is made at the text those pieces stand for, placeholders in the new text resolved. Every line of the view ends with a line break, as `read_file` shows it, and a line break written into a file whose lines end with `\r\n` stands for one. Other sensitive files (shown as summaries) and protected source refuse anchor edits before any comparison, pointing to `write_file`, a `sensitive_data` command or `edit_protected`. Regressions `edit_file_anchors_tell_nothing_of_a_sensitive_file`, `edits_of_sensitive_files_match_what_was_shown_never_the_file`, `an_edit_matches_the_view_a_sensitive_file_was_shown`, `what_was_shown_written_back_leaves_the_file_as_it_was` and `an_edit_view_cuts_only_what_is_shown_as_written` |
 | DECLASS-2026-054 | A restored value's length in a write's result | CWE-200 Exposure of Sensitive Information | `write_file` reported the size of the file it wrote, with every value restored from a placeholder in it: writing `x=⟨secret:DB_PASSWORD#1⟩` told the frontier the length of the password, and of any value it can name by placeholder. Found by a second review of this branch, not observed in a run | The result reports the size of the text the frontier wrote. `edit_file` and `edit_protected` report no size, and the diffs the frontier is shown name sensitive files without their content. Regression `edits_of_sensitive_files_match_what_was_shown_never_the_file` |
+| DECLASS-2026-055 | Credential reuse across provider endpoints | CWE-923 Improper Restriction of Communication Channel to Intended Endpoints | Earlier releases could reuse a configured provider credential after an endpoint change. This is a potential disclosure path. | Starting with 0.4.1, check the recipient and credential source before dispatch and on resume. Store pasted keys separately per role and endpoint. Require setup for unverifiable keys. Regression coverage is in `setup_doctor.rs`, `chat_session.rs` and `overrides.rs`. |
 
 Related hardening: offline `declass doctor` now skips network-enabled stdio MCP servers as well as
 HTTP MCP servers; `--online` is required to start either. This closes an unexpected network path

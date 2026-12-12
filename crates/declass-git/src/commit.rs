@@ -19,6 +19,8 @@ pub struct Committed {
     pub parent: Option<String>,
     /// The branch it was recorded on (`None`: detached HEAD).
     pub branch: Option<String>,
+    /// HEAD was advanced even when the real index was busy or unwritable.
+    pub index_updated: bool,
 }
 
 /// Who a commit is by.
@@ -223,14 +225,7 @@ impl Git {
                 };
                 entries.push((p, entry));
             }
-            for (p, entry) in &entries {
-                self.run(
-                    workspace,
-                    &update_index(p, entry.as_deref()),
-                    &private,
-                    None,
-                )?;
-            }
+            self.run(workspace, &update_index(&entries), &private, None)?;
             let tree = self.text_env(workspace, &["write-tree"], &private)?;
             if let Some(p) = &parent {
                 let old = self.text(workspace, &["rev-parse", &format!("{p}^{{tree}}")])?;
@@ -271,10 +266,11 @@ impl Git {
             &[],
             None,
         )?;
-        // The real index follows the commit for these paths only.
-        for (p, entry) in &entries {
-            self.run(workspace, &update_index(p, entry.as_deref()), &[], None)?;
-        }
+        // The ref update is the commit point. Keep its receipt even if the
+        // single locked index reconciliation fails. Never repeat update-ref.
+        let index_updated = self
+            .run(workspace, &update_index(&entries), &[], None)
+            .is_ok();
         let branch = self
             .run_accepting(
                 workspace,
@@ -290,6 +286,7 @@ impl Git {
             hash,
             parent,
             branch,
+            index_updated,
         })
     }
 
@@ -304,13 +301,25 @@ impl Git {
     }
 }
 
-/// The `update-index` call that sets `path` to `entry` (`mode,blob,path`), or
-/// removes it when `None`.
-fn update_index<'a>(path: &'a str, entry: Option<&'a str>) -> Vec<&'a str> {
-    match entry {
-        Some(info) => vec!["update-index", "--add", "--cacheinfo", info],
-        None => vec!["update-index", "--force-remove", "--", path],
+/// One invocation acquires Git's index lock once. A mixed batch names
+/// additions through --cacheinfo and removals after the option terminator.
+fn update_index<'a>(entries: &'a [(&String, Option<String>)]) -> Vec<&'a str> {
+    let mut args = vec!["update-index", "--add"];
+    for (_, entry) in entries {
+        if let Some(info) = entry {
+            args.extend(["--cacheinfo", info.as_str()]);
+        }
     }
+    if entries.iter().any(|(_, entry)| entry.is_none()) {
+        args.extend(["--force-remove", "--"]);
+        args.extend(
+            entries
+                .iter()
+                .filter(|(_, entry)| entry.is_none())
+                .map(|(path, _)| path.as_str()),
+        );
+    }
+    args
 }
 
 #[cfg(test)]
@@ -506,5 +515,54 @@ mod tests {
         assert!(d.contains("-one\n+two"), "{d}");
         // The checkpoint store never touched the user's refs.
         assert_eq!(git_in(&ws, &git, &["for-each-ref", "refs/declass"]), "");
+    }
+
+    #[test]
+    fn published_commit_is_reported_even_when_the_real_index_is_locked() {
+        let (d, ws, git) = repo();
+        std::fs::write(ws.join("a.txt"), "modified").unwrap();
+        std::fs::write(ws.join(".git/index.lock"), "other").unwrap();
+        let c = git
+            .commit_paths(
+                &ws,
+                &d.path().join("temp.index"),
+                &["a.txt".into()],
+                "test",
+                &op(),
+            )
+            .unwrap();
+        assert_eq!(git.head(&ws).unwrap().unwrap(), c.hash);
+        assert!(!c.index_updated);
+        assert_eq!(
+            std::fs::read_to_string(ws.join(".git/index.lock")).unwrap(),
+            "other"
+        );
+    }
+
+    #[test]
+    fn mixed_index_update_preserves_unrelated_staging_and_file_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let (d, ws, git) = repo();
+        std::fs::remove_file(ws.join("a.txt")).unwrap();
+        std::fs::write(ws.join("b.txt"), "staged").unwrap();
+        git_in(&ws, &git, &["add", "b.txt"]);
+        std::fs::write(ws.join("new"), "hello").unwrap();
+        std::fs::set_permissions(ws.join("new"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let c = git
+            .commit_paths(
+                &ws,
+                &d.path().join("temp.index"),
+                &["a.txt".into(), "new".into()],
+                "mixed",
+                &op(),
+            )
+            .unwrap();
+        assert!(c.index_updated);
+        assert_eq!(
+            git_in(&ws, &git, &["diff", "--cached", "--name-only"]),
+            "b.txt"
+        );
+        assert!(git_in(&ws, &git, &["ls-tree", "HEAD", "new"]).starts_with("100755"));
+        assert!(git_in(&ws, &git, &["ls-tree", "HEAD", "a.txt"]).is_empty());
     }
 }

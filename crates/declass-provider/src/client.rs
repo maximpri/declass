@@ -270,20 +270,23 @@ impl ChatProvider {
         tap: Option<&dyn StreamTap>,
     ) -> Result<Response, ProviderError> {
         let mut attempts = AttemptUsage::default();
-        let mut in_flight = false;
-        self.retrying(req, &mut attempts, &mut in_flight, tap)
-            .await
-            .map_err(|mut e| {
-                e.failed_usage = attempts.estimated_failed;
-                e
-            })
+        // Cover token renewal, retries, backoff and the entire response stream.
+        // The active task may be a short turn on a long-lived provider.
+        let result = tokio::select! {
+            biased;
+            error = self.stop() => Err(error),
+            result = self.retrying(req, &mut attempts, tap) => result,
+        };
+        result.map_err(|mut e| {
+            e.failed_usage = attempts.estimated_failed;
+            e
+        })
     }
 
     async fn retrying(
         &self,
         req: &Request,
         attempts: &mut AttemptUsage,
-        in_flight: &mut bool,
         tap: Option<&dyn StreamTap>,
     ) -> Result<Response, ProviderError> {
         let body = serde_json::to_vec(&self.body(req))
@@ -294,9 +297,7 @@ impl ChatProvider {
         let mut renewed = false;
         let mut token_failures = 0u32;
         loop {
-            if self.cancelled() {
-                return Err(ProviderError::new(ErrorKind::Cancelled, "interrupted"));
-            }
+            self.check_limits()?;
             let (headers, token) = match self.headers().await {
                 Ok(h) => h,
                 // Renewing a token can fail for the same transient reasons
@@ -313,25 +314,17 @@ impl ChatProvider {
                     let jitter = f64::from(started.elapsed().subsec_nanos() % 1000) / 1000.0;
                     let delay =
                         backoff(token_failures - 1, jitter).mul_f64(self.config.backoff_scale);
-                    self.pause(delay, &err).await?;
+                    tokio::time::sleep(delay).await;
                     continue;
                 }
                 Err(err) => return Err(err),
             };
+            self.check_limits()?;
             attempts.attempts += 1;
             if let Some(tap) = tap {
                 tap.event(StreamEvent::Attempt(attempts.attempts));
             }
-            let attempt = self.attempt(&url, &headers, &body, req, tap);
-            *in_flight = true;
-            let result = match self.config.deadline {
-                Some(at) => match tokio::time::timeout_at(at, attempt).await {
-                    Ok(r) => r,
-                    Err(_) => return Err(deadline_error("the request was still in flight")),
-                },
-                None => attempt.await,
-            };
-            *in_flight = false;
+            let result = self.attempt(&url, &headers, &body, req, tap).await;
             match result {
                 Ok(mut response) => {
                     attempts.billed = response.usage;
@@ -367,43 +360,52 @@ impl ChatProvider {
                         .map(|delay| delay.min(MAX_SERVER_RETRY_AFTER))
                         .unwrap_or_else(|| backoff(attempts.attempts - 1, jitter))
                         .mul_f64(self.config.backoff_scale);
-                    self.pause(delay, &err).await?;
+                    tokio::time::sleep(delay).await;
                 }
             }
         }
     }
 
-    fn cancelled(&self) -> bool {
-        self.config
+    fn check_limits(&self) -> Result<(), ProviderError> {
+        let active = crate::execution::Clock::current();
+        if self
+            .config
             .cancel
             .as_ref()
-            .is_some_and(|c| c.load(Ordering::SeqCst))
+            .is_some_and(|flag| flag.load(Ordering::SeqCst))
+            || active.as_ref().is_some_and(|clock| clock.cancelled())
+        {
+            return Err(ProviderError::new(ErrorKind::Cancelled, "interrupted"));
+        }
+        if self
+            .config
+            .deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+            || active.is_some_and(|clock| clock.remaining().is_zero())
+        {
+            return Err(deadline_error("the request was still in flight"));
+        }
+        Ok(())
     }
 
-    /// Waits `delay` before the next attempt, watching the cancel flag; fails
-    /// when the deadline comes first.
-    async fn pause(&self, delay: Duration, last: &ProviderError) -> Result<(), ProviderError> {
-        let wake = Instant::now() + delay;
-        if let Some(at) = self.config.deadline
-            && wake >= at
-        {
-            tokio::time::sleep_until(at).await;
-            return Err(deadline_error(&last.to_string()));
-        }
+    async fn stop(&self) -> ProviderError {
+        let active = crate::execution::Clock::current();
+        let deadline = self
+            .config
+            .deadline
+            .into_iter()
+            .chain(active.as_ref().map(|c| c.deadline))
+            .min();
         loop {
-            if self.cancelled() {
-                return Err(ProviderError::new(ErrorKind::Cancelled, "interrupted"));
+            if let Err(error) = self.check_limits() {
+                return error;
             }
-            let now = Instant::now();
-            if now >= wake {
-                return Ok(());
+            let poll = (self.config.cancel.is_some() || active.is_some())
+                .then(|| Instant::now() + CANCEL_POLL);
+            match deadline.into_iter().chain(poll).min() {
+                Some(wake) => tokio::time::sleep_until(wake).await,
+                None => std::future::pending::<()>().await,
             }
-            let step = if self.config.cancel.is_some() {
-                (wake - now).min(CANCEL_POLL)
-            } else {
-                wake - now
-            };
-            tokio::time::sleep(step).await;
         }
     }
 

@@ -484,6 +484,23 @@ async fn operator_messages_cross_the_boundary_like_task_text() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn setup_work_is_charged_across_resume() {
+    let f = fixture(false, 2);
+    let limits = SessionLimits {
+        frontier_requests: 5,
+        working_time: Duration::from_secs(3),
+    };
+    let mut session = f.open(limits, false);
+    session.charge_setup(Duration::from_secs(2)).unwrap();
+    drop(session);
+    let mut resumed = f.open(limits, true);
+    assert_eq!(resumed.worked(), Duration::from_secs(2));
+    resumed.charge_setup(Duration::from_secs(1)).unwrap();
+    assert_eq!(resumed.spent(), Some("session.wall_clock_minutes"));
+    assert_eq!(f.frontier.count(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn limits_stop_turns_and_the_session_counts_its_own() {
     // A turn may send 2 requests, the session 5: two turns stop at the turn
     // limit, the third at the session's after its fifth request.

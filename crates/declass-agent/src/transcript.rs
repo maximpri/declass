@@ -12,6 +12,13 @@ use std::sync::Arc;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Entry {
+    /// A logical frontier request is charged before dispatch so interruption
+    /// or a crash cannot refund its slot. Usage settles the reservation.
+    RequestReserved,
+    /// Time spent preparing a session before its first interactive turn.
+    SessionSetup {
+        seconds: f64,
+    },
     ReviewUsage {
         usage: declass_boundary::review::UsageStats,
     },
@@ -167,6 +174,37 @@ pub enum Entry {
     },
 }
 
+/// Logical requests in an ordered transcript, including older segments
+/// written before reservations and nested requests from concurrent children.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RequestCounter {
+    total: u64,
+    pending: u64,
+}
+
+impl RequestCounter {
+    pub fn observe(&mut self, entry: &Entry) {
+        let settled = match entry {
+            Entry::RequestReserved => {
+                self.pending += 1;
+                self.total += 1;
+                return;
+            }
+            Entry::Usage { .. } => 1,
+            Entry::ReviewUsage { usage } => usage.calls,
+            Entry::Subagent { entry, .. } => return self.observe(entry),
+            _ => return,
+        };
+        self.total += settled.saturating_sub(self.pending);
+        self.pending = self.pending.saturating_sub(settled);
+    }
+
+    pub fn total(&self) -> u64 {
+        self.total
+    }
+}
+
+#[derive(Clone)]
 pub struct Transcript {
     path: PathBuf,
     wait: Option<Arc<dyn HostWait>>,

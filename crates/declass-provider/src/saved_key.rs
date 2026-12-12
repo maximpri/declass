@@ -7,6 +7,8 @@
 use crate::client::TokenSource;
 use crate::error::{ErrorKind, ProviderError};
 use futures_util::future::BoxFuture;
+use std::io::Read;
+use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 
 #[derive(Clone)]
@@ -29,15 +31,40 @@ impl SavedKey {
 
     /// The key, trimmed; an error that names the file, never its content.
     pub fn read(&self) -> Result<String, ProviderError> {
-        let key = std::fs::read_to_string(&self.path).map_err(|e| {
-            ProviderError::new(
-                ErrorKind::Auth,
-                format!(
-                    "the saved API key ({}) cannot be read: {e}; run `declass setup` to save it again",
-                    self.path.display()
-                ),
-            )
-        })?;
+        let read = || -> Result<String, declass_fs::FsError> {
+            let parent = self
+                .path
+                .parent()
+                .ok_or_else(|| declass_fs::FsError::Outside(self.path.display().to_string()))?;
+            let rel = self.path.strip_prefix(parent).expect("child of parent");
+            let file = declass_fs::pinned::PinnedParent::open(parent, rel, false)?.open_read()?;
+            let metadata = file
+                .metadata()
+                .map_err(|e| declass_fs::FsError::io("inspect", &self.path, e))?;
+            if metadata.permissions().mode() & 0o077 != 0 {
+                return Err(declass_fs::FsError::io(
+                    "read",
+                    &self.path,
+                    "key is accessible to other users. Set permissions to 0600",
+                ));
+            }
+            let mut key = String::new();
+            file.take(65537)
+                .read_to_string(&mut key)
+                .map_err(|e| declass_fs::FsError::io("read", &self.path, e))?;
+            if key.len() > 65536 {
+                return Err(declass_fs::FsError::io(
+                    "read",
+                    &self.path,
+                    "key file too large",
+                ));
+            }
+            Ok(key)
+        };
+        let key = read().map_err(|e| ProviderError::new(
+            ErrorKind::Auth,
+            format!("the saved API key ({}) cannot be read: {e}; run `declass setup` to save it again",self.path.display())
+        ))?;
         let key = key.trim().to_owned();
         if key.is_empty() {
             return Err(ProviderError::new(
@@ -76,13 +103,16 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("declass-saved-key-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("api_key");
-        std::fs::write(&path, "local-key-1\n").unwrap();
+        declass_fs::private::write_private(&path, b"local-key-1\n").unwrap();
         let key = SavedKey::new(path.clone());
         assert_eq!(key.token().await.unwrap(), "local-key-1");
         assert!(!format!("{key:?}").contains("local-key-1"));
         let refused = key.refused("local-key-1").await.unwrap_err();
         assert!(!refused.message.contains("local-key-1"));
-        std::fs::write(&path, " \n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let err = key.token().await.unwrap_err();
+        assert!(err.message.contains("0600") && !err.message.contains("local-key-1"));
+        declass_fs::private::write_private(&path, b" \n").unwrap();
         assert!(key.token().await.unwrap_err().message.contains("empty"));
         std::fs::remove_file(&path).unwrap();
         assert!(key.token().await.is_err());

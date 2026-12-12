@@ -148,6 +148,7 @@ impl Fixture {
             ..RunConfig::new(workspace.clone(), run_dir, objective)
         };
         let manifest = RunManifest {
+            providers: None,
             run_id: "goal-test".into(),
             mode: Mode::Hybrid,
             objective: objective.into(),

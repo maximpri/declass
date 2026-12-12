@@ -1055,6 +1055,30 @@ async fn a_persistent_outage_retries_until_the_deadline() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_child_clock_does_not_outlive_or_shorten_its_parent() {
+    use crate::execution::Clock;
+    let down = Down::new(Some(503));
+    let cfg = ProviderConfig::new("https://frontier.example/v1", "m", Role::Frontier);
+    let provider = ChatProvider::new(cfg, Box::new(down)).unwrap();
+    let now = tokio::time::Instant::now();
+    let parent = now + Duration::from_secs(30);
+    Clock::scope(parent, Arc::default(), async {
+        for seconds in [4, 40] {
+            let error = Clock::child(
+                now + Duration::from_secs(seconds),
+                provider.create(&request()),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(error.kind, ErrorKind::Deadline);
+            assert_eq!(now.elapsed(), Duration::from_secs(seconds.min(30)));
+        }
+    })
+    .await;
+    assert!(Clock::current().is_none());
+}
+
+#[tokio::test(start_paused = true)]
 async fn an_attempt_in_flight_is_cut_off_at_the_deadline() {
     struct Hang;
     impl Transport for Hang {

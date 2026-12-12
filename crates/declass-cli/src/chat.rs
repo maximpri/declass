@@ -405,6 +405,7 @@ pub(crate) enum Command {
     Privacy,
     Diff,
     Undo,
+    Recover(String),
     Help,
     /// Leave the session open (resumable).
     Quit,
@@ -442,6 +443,7 @@ pub(crate) const COMMANDS: &[&str] = &[
     "/privacy",
     "/stop",
     "/undo",
+    "/recover",
     "/skills",
     "/skill",
     "/plugins",
@@ -479,6 +481,7 @@ pub(crate) fn parse(line: &str) -> Command {
         ("skill", Command::Skill as fn(String) -> Command),
         ("command", Command::PluginPrompt),
         ("plan", Command::Plan),
+        ("recover", Command::Recover),
         ("answer", Command::Answer),
     ] {
         if let Some(rest) = word.strip_prefix(prefix)
@@ -569,6 +572,7 @@ Workspace commands (task text and loaded guidance use the session privacy bounda
   /privacy offline preview of file rules, destinations and policy exceptions
   /status  turns, requests, tokens and time against the limits
   /diff    what changed in the workspace (sensitive files are only named)
+  /recover [--keep-current N | --restore N]  list or resolve file conflicts
   /undo    revert the file writes of the last turn (repeat for earlier turns)
   /attach <path>          attach a text file or image; dropped paths work too
   /attachments           list files and images waiting for your next message
@@ -949,10 +953,37 @@ Add --no-privacy to confirm, or use --mode hybrid."
     }
     let mut cfg = load_config(&ws, emb)?;
     let frontier_override = args.frontier_url.is_some() || args.frontier_model.is_some();
-    let mut mode = match args.resume {
+    // Resolve --resume once, before opening the screen, reading input or
+    // changing the session. Internal restarts below can still reopen it.
+    let mut initial = args
+        .resume
+        .as_ref()
+        .map(|id| resumed(&ws, id.clone()))
+        .transpose()?;
+    let mut mode = match &initial {
         None => crate::overrides::resolve_mode(&cfg, args.mode, frontier_override)?,
-        // The session's own mode, from its record, once it is read.
-        Some(_) => args.mode.unwrap_or(Mode::Hybrid),
+        Some(m) => {
+            ensure!(
+                args.mode.is_none_or(|mode| mode == m.mode),
+                "--mode conflicts with --resume: the saved session uses --mode {}",
+                m.mode.as_str()
+            );
+            if let Some(url) = &args.frontier_url {
+                ensure!(
+                    m.mode != Mode::TopClearance
+                        && crate::credentials::same_endpoint(url, &m.frontier_url),
+                    "--frontier-url conflicts with --resume: start a new session to change providers"
+                );
+            }
+            if let Some(model) = &args.frontier_model {
+                ensure!(
+                    m.mode != Mode::TopClearance && model == &m.frontier_model,
+                    "--frontier-model conflicts with --resume: start a new session to change models"
+                );
+            }
+            crate::overrides::check(&cfg, m)?;
+            m.mode
+        }
     };
     let tty = std::io::stdin().is_terminal();
     // A first session in a terminal sets up its models before the screen opens.
@@ -964,7 +995,7 @@ Add --no-privacy to confirm, or use --mode hybrid."
                 declass_tui::setup::Outcome::Saved { .. } => {}
                 declass_tui::setup::Outcome::Cancelled => {
                     eprintln!(
-                        "Setup cancelled; nothing was saved. Run `declass` again (or `declass setup`) when you are ready."
+                        "Setup cancelled. No model settings were saved. Run `declass` again (or `declass setup`) when you are ready."
                     );
                     return Ok(2);
                 }
@@ -1045,7 +1076,13 @@ Add --no-privacy to confirm, or use --mode hybrid."
                     message.is_none(),
                     "--resume continues a session; send the message once it is open"
                 );
-                (resumed(&ws, id)?, true)
+                (
+                    match initial.take() {
+                        Some(m) => m,
+                        None => resumed(&ws, id)?,
+                    },
+                    true,
+                )
             }
             None => {
                 show_privacy(
@@ -1161,6 +1198,8 @@ Add --no-privacy to confirm, or use --mode hybrid."
                 crate::goals::Store::load(&run_dir)?.start(&manifest.objective, goal_turns)?;
             }
         }
+        interrupted.store(false, Ordering::SeqCst);
+        io.working.store(true, Ordering::SeqCst);
         let limits = session_limits(&interrupted);
         let mut audit = None;
         let mut front = ChatFront {
@@ -1185,6 +1224,7 @@ Add --no-privacy to confirm, or use --mode hybrid."
         ))
         .catch_unwind()
         .await;
+        io.working.store(false, Ordering::SeqCst);
         let (terminal, stats, switch) = settle(driven);
         if switch.is_none() {
             screen.close();
@@ -1259,7 +1299,8 @@ pub(crate) fn new_manifest(
     cfg: &declass_config::Config,
     new: NewSession<'_>,
 ) -> Result<RunManifest> {
-    Ok(RunManifest {
+    RunManifest {
+        providers: None,
         run_id: new.run_id,
         mode: new.mode,
         objective: new.first,
@@ -1279,7 +1320,8 @@ pub(crate) fn new_manifest(
         session: true,
         images: new.images,
         files: new.files,
-    })
+    }
+    .bind(cfg)
 }
 
 /// The local model a new session in `mode` uses when the owner configured
@@ -1622,10 +1664,40 @@ pub(crate) async fn converse<F: Front>(
     hooks: &declass_agent::Hooks,
     front: &mut F,
 ) -> Result<(Terminal, RunStats, Option<SessionChange>)> {
-    let planning = if resume {
-        Session::persisted_planning(run_dir).map_err(anyhow::Error::msg)?
+    let session_limits = SessionLimits {
+        frontier_requests: cfg.int("session.frontier_requests")? as u64,
+        working_time: Duration::from_secs(cfg.int("session.wall_clock_minutes")? as u64 * 60),
+    };
+    let started = tokio::time::Instant::now();
+    let (planning, worked) = if resume {
+        Session::persisted_for_setup(run_dir).map_err(anyhow::Error::msg)?
     } else {
-        front.starts_planning()
+        (front.starts_planning(), Duration::ZERO)
+    };
+    let turn_time = Duration::from_secs(cfg.int("limits.wall_clock_minutes")? as u64 * 60);
+    let remaining = session_limits.working_time.saturating_sub(worked);
+    let deadline = started + turn_time.min(remaining);
+    let Some(prepared) = limits
+        .setup(
+            deadline,
+            prepare(
+                ws, manifest, cfg, oversight, run_dir, limits, audit, hooks, planning,
+            ),
+        )
+        .await
+    else {
+        let which = if remaining <= turn_time {
+            "session.wall_clock_minutes"
+        } else {
+            "limits.wall_clock_minutes"
+        };
+        let elapsed = started.elapsed();
+        let mut stats = crate::previous_stats(run_dir);
+        stats.wall_seconds = worked.saturating_add(elapsed).as_secs_f64();
+        declass_agent::transcript::Transcript::open(run_dir)?.append(&Entry::SessionSetup {
+            seconds: elapsed.as_secs_f64(),
+        })?;
+        return Ok((limits.setup_stop(which), stats, None));
     };
     let Prepared {
         git,
@@ -1633,18 +1705,11 @@ pub(crate) async fn converse<F: Front>(
         frontier,
         run_cfg,
         notices,
-    } = prepare(
-        ws, manifest, cfg, oversight, run_dir, limits, audit, hooks, planning,
-    )
-    .await?;
+    } = prepared?;
     let passthrough = PassThrough { max_bytes: 60_000 };
     let presenter: &dyn Presenter = match &engine {
         Some(e) => e.as_ref(),
         None => &passthrough,
-    };
-    let session_limits = SessionLimits {
-        frontier_requests: cfg.int("session.frontier_requests")? as u64,
-        working_time: Duration::from_secs(cfg.int("session.wall_clock_minutes")? as u64 * 60),
     };
     let mut session = Session::open(
         &run_cfg,
@@ -1692,8 +1757,17 @@ pub(crate) async fn converse<F: Front>(
         held: &held,
         notices: &notices,
     };
+    session
+        .charge_setup(started.elapsed())
+        .map_err(anyhow::Error::msg)?;
     let (closed, switch) = front.hold(&mut session, &open).await?;
-    let (terminal, mut stats) = session.end(closed);
+    let remaining = session_limits.working_time.saturating_sub(session.worked());
+    let (terminal, mut stats) = declass_boundary::model::Clock::scope(
+        tokio::time::Instant::now() + turn_time.min(remaining),
+        limits.interrupted.clone(),
+        async { session.end(closed) },
+    )
+    .await;
     crate::mcp::stop(&run_cfg).await;
     // The session's language servers lived across its turns; stop them now.
     if let Some(lsp) = &run_cfg.lsp {
@@ -1725,6 +1799,7 @@ impl Front for ChatFront<'_> {
         open: &Open<'_>,
     ) -> Result<(bool, Option<SessionChange>)> {
         let io = self.io;
+        io.working.store(false, Ordering::SeqCst);
         if self.start_planning {
             session.set_planning(true).map_err(anyhow::Error::msg)?;
         }
@@ -2053,6 +2128,16 @@ async fn conduct(
                 goals.describe(),
             )),
             Command::Diff => io.screen.diff(&local_diff(git, ws, run_dir, presenter)),
+            Command::Recover(raw) => match crate::recovery::interactive(
+                &raw,
+                run_dir,
+                ws,
+                session.is_planning(),
+                ctx.audit,
+            ) {
+                Ok(msg) => say(&msg),
+                Err(e) => say(&declass_tui::term::safe(&format!("recover: {e:#}"))),
+            },
             Command::Undo => match session.undo() {
                 Ok((turn, paths)) if paths.is_empty() => {
                     say(&format!("turn {turn} wrote no files; nothing to revert"))
@@ -2468,6 +2553,7 @@ async fn take_turn(
                             Command::Quit
                             | Command::Close
                             | Command::Undo
+                            | Command::Recover(_)
                             | Command::Status
                             | Command::Privacy
                             | Command::Skill(_)
@@ -2479,7 +2565,7 @@ async fn take_turn(
                                     attachments_committed = true;
                                 }
                                 let pauses = match parse(&line) {
-                                    Command::Quit | Command::Close | Command::Undo | Command::Mode(_) => true,
+                                    Command::Quit | Command::Close | Command::Undo | Command::Recover(_) | Command::Mode(_) => true,
                                     Command::Goal(raw) => !matches!(goal_action(&raw), GoalAction::Status),
                                     _ => false,
                                 };
@@ -2914,6 +3000,24 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn setup_is_bounded_and_a_fresh_turn_can_start_afterwards() {
+        let flag = Arc::new(AtomicBool::new(false));
+        let limits = session_limits(&flag);
+        let now = tokio::time::Instant::now();
+        let outcome = limits
+            .setup(now, async { panic!("expired setup ran") })
+            .await;
+        assert!(outcome.is_none());
+        let pending = std::future::pending::<()>();
+        let outcome = limits.setup(now + Duration::from_millis(10), pending).await;
+        assert!(outcome.is_none());
+        assert!(declass_boundary::model::Clock::current().is_none());
+        assert!(limits.setup(limits.deadline, async {}).await.is_some());
+        flag.store(true, Ordering::SeqCst);
+        assert!(limits.setup(limits.deadline, async {}).await.is_none());
+    }
+
+    #[tokio::test]
     async fn planning_before_first_message_preserves_mode_and_rejects_goals() {
         let dir = tempfile::tempdir().unwrap();
         let cfg = declass_config::Config::load(&dir.path().join("owner.toml"), None).unwrap();
@@ -3086,6 +3190,10 @@ mod tests {
         assert_eq!(parse("./screen.png"), image("./screen.png", false));
         assert_eq!(parse("screen.PNG"), image("screen.PNG", false));
         assert_eq!(parse("/attachments"), Command::Attachments);
+        assert_eq!(
+            parse("/recover --restore 5"),
+            Command::Recover("--restore 5".into())
+        );
         assert_eq!(parse("/detach all"), Command::Detach("all".into()));
     }
 

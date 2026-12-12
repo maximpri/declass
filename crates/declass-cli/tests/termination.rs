@@ -47,12 +47,14 @@ enum Step {
     /// Start answering, then drop the connection (an attempt that failed
     /// after output started).
     CutAfterOutput,
+    TruncatedCall,
 }
 
 #[derive(Clone)]
 struct Frontier {
     steps: Arc<Mutex<VecDeque<Step>>>,
     requests: Arc<Mutex<u32>>,
+    last_body: Arc<Mutex<Vec<u8>>>,
     flag: Arc<AtomicBool>,
     /// Usage reported per answer (prompt, completion tokens).
     usage: (u64, u64),
@@ -63,6 +65,7 @@ impl Frontier {
         Self {
             steps: Arc::new(Mutex::new(steps.into())),
             requests: Arc::default(),
+            last_body: Arc::default(),
             flag: flag.clone(),
             usage: (1000, 20),
         }
@@ -79,6 +82,7 @@ impl Transport for Frontier {
         _headers: Vec<(String, String)>,
         _body: Vec<u8>,
     ) -> BoxFuture<'static, Result<HttpReply, ProviderError>> {
+        *self.last_body.lock().unwrap() = _body;
         let n = {
             let mut r = self.requests.lock().unwrap();
             *r += 1;
@@ -127,6 +131,17 @@ impl Transport for Frontier {
                 self.flag.store(true, Ordering::SeqCst);
                 Box::pin(futures_util::future::pending())
             }
+            Step::TruncatedCall => Box::pin(async move {
+                let call = json!({"choices":[{"delta":{"content":"Partial","tool_calls":[{"index":0,"id":"cut-off-id","type":"function","function":{"name":"write_file","arguments":"{"}}]},"finish_reason":"length"}]});
+                Ok(HttpReply {
+                    status: 200,
+                    headers: vec![],
+                    body: futures_util::stream::iter([Ok(Bytes::from(format!(
+                        "data: {call}\n\ndata: [DONE]\n\n"
+                    )))])
+                    .boxed(),
+                })
+            }),
             Step::CutAfterOutput => Box::pin(async move {
                 let chunks: [Result<Bytes, String>; 2] = [
                     Ok(Bytes::from_static(
@@ -509,7 +524,8 @@ async fn a_local_model_outage_ends_at_the_wall_clock_without_a_degraded_result()
     // take most of a second on a heavily loaded machine; three seconds leaves
     // room for the retries this test is about.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-    lc.deadline = Some(deadline);
+    // A long-lived local provider must obey the active, shorter turn.
+    lc.deadline = Some(deadline + Duration::from_secs(6));
     lc.cancel = Some(flag.clone());
     let local = ChatProvider::new(lc, Box::new(unreachable.clone())).unwrap();
     let policy = Policy {
@@ -529,6 +545,7 @@ async fn a_local_model_outage_ends_at_the_wall_clock_without_a_degraded_result()
     s.wall_clock = Duration::from_secs(60);
     s.deadline = Some(deadline);
     let ended = session(s).await;
+    assert!(tokio::time::Instant::now() < deadline + Duration::from_secs(4));
     assert_eq!(
         ended.terminal,
         Terminal::BudgetStopped {
@@ -607,8 +624,10 @@ async fn an_interrupted_run_resumes_to_completion_with_one_intact_audit_chain() 
     );
     let summary = stored_summary(&root);
     assert_eq!(summary["terminal"]["state"], "completed");
-    // Usage of both sessions: two answered requests before, one after.
+    // The unanswered second request still used one slot, without billing
+    // invented tokens or adding an assistant turn.
     assert_eq!(summary["stats"]["turns"], 2);
+    assert_eq!(summary["stats"]["unanswered_requests"], 1);
     // One log, both sessions, each with its end; chain and anchor intact.
     assert_eq!(run_ends(&root), ["failed", "completed"]);
     chain_is_intact(&root);
@@ -730,6 +749,71 @@ fn whole_lines(path: &Path) -> Vec<Value> {
     text.lines()
         .map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("{}: {e}: {l}", path.display())))
         .collect()
+}
+
+#[test]
+fn an_external_edit_after_preparation_aborts_the_write_and_survives_resume() {
+    use declass_agent::journal::{self, WriteJournal};
+    let (_d, root) = workspace();
+    let ws = root.join("ws");
+    let run = run_dir(&root);
+    let path = Path::new("src/lib.rs");
+    let mut journal = WriteJournal::open(&run).unwrap();
+    let edited = ws.join(path);
+    let mut fired = false;
+    let _guard = declass_fs::fault::inject(&root, move |op, log| {
+        if !fired && op == "append" && log.ends_with("writes.jsonl") {
+            fired = true;
+            std::fs::write(&edited, "operator edit").unwrap();
+        }
+        None
+    });
+    assert!(
+        journal
+            .write(&ws, path, b"competing edit", &declass_fs::Precondition::Any)
+            .is_err()
+    );
+    let records = whole_lines(&run.join("writes.jsonl"));
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[0]["state"], "pending");
+    assert_eq!(records[1]["state"], "aborted");
+    assert!(journal::written(&run).is_empty());
+    assert!(WriteJournal::recover(&run, &ws).unwrap().is_empty());
+    assert_eq!(std::fs::read(ws.join(path)).unwrap(), b"operator edit");
+}
+
+#[test]
+fn failed_applied_record_after_rename_is_recoverable_once() {
+    use declass_agent::journal::WriteJournal;
+    let (_d, root) = workspace();
+    let ws = root.join("ws");
+    let run = run_dir(&root);
+    let path = Path::new("src/lib.rs");
+    let before = std::fs::read(ws.join(path)).unwrap();
+    let mut journal = WriteJournal::open(&run).unwrap();
+    let mut appends = 0;
+    let _guard = declass_fs::fault::inject(&root, move |op, log| {
+        if op == "append" && log.ends_with("writes.jsonl") {
+            appends += 1;
+            if appends == 2 {
+                return Some(declass_fs::fault::Fault {
+                    after_bytes: 3,
+                    errno: rustix_nospc(),
+                });
+            }
+        }
+        None
+    });
+    assert!(
+        journal
+            .write(&ws, path, b"new", &declass_fs::Precondition::Any)
+            .is_err()
+    );
+    assert_eq!(std::fs::read(ws.join(path)).unwrap(), b"new");
+    assert_eq!(whole_lines(&run.join("writes.jsonl")).len(), 1);
+    assert_eq!(WriteJournal::recover(&run, &ws).unwrap(), [path.to_owned()]);
+    assert_eq!(std::fs::read(ws.join(path)).unwrap(), before);
+    assert!(WriteJournal::recover(&run, &ws).unwrap().is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -879,4 +963,80 @@ async fn attempts_that_failed_mid_stream_are_recorded_once() {
         .map(|e| e["usage"]["output"].as_u64().unwrap())
         .sum();
     assert_eq!(recorded, failed);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn interrupted_request_spends_the_last_slot_across_resume() {
+    let (_d, root) = workspace();
+    let passthrough = PassThrough { max_bytes: 60_000 };
+    let flag = Arc::new(AtomicBool::new(false));
+    let first = Frontier::new(vec![Step::InterruptAndHang], &flag);
+    let mut start = Session::new(&root, first.clone(), &passthrough);
+    start.frontier_requests = 1;
+    start.flag = flag;
+    let stopped = session(start).await;
+    assert!(matches!(stopped.terminal, Terminal::Failed { .. }));
+    assert_eq!(first.requests(), 1);
+
+    let flag = Arc::new(AtomicBool::new(false));
+    let next = Frontier::new(vec![], &flag);
+    let mut resume = Session::new(&root, next.clone(), &passthrough);
+    resume.frontier_requests = 1;
+    resume.resume = true;
+    let result = session(resume).await;
+    assert_eq!(
+        result.terminal,
+        Terminal::BudgetStopped {
+            which: "frontier_requests".into()
+        }
+    );
+    assert_eq!(next.requests(), 0);
+    assert_eq!(result.summary["stats"]["turns"], 0);
+    assert_eq!(result.summary["stats"]["unanswered_requests"], 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn budget_regression_stops_command_at_turn_deadline() {
+    let (_d, root) = workspace();
+    let marker = root.join("ws/too-late");
+    let cmd = format!("sleep 4; echo finished > {}", marker.display());
+    let flag = Arc::new(AtomicBool::new(false));
+    let frontier = Frontier::new(
+        vec![Step::Call("run_command", json!({"command": cmd}))],
+        &flag,
+    );
+    let passthrough = PassThrough { max_bytes: 60_000 };
+    let mut s = Session::new(&root, frontier.clone(), &passthrough);
+    s.wall_clock = Duration::from_millis(1200);
+    let ended = session(s).await;
+    assert_eq!(
+        ended.terminal,
+        Terminal::BudgetStopped {
+            which: "wall_clock".into()
+        }
+    );
+    assert_eq!(frontier.requests(), 1);
+    assert!(!marker.exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn budget_regression_partial_calls_are_never_replayed() {
+    let (_d, root) = workspace();
+    let flag = Arc::new(AtomicBool::new(false));
+    let frontier = Frontier::new(
+        vec![
+            Step::TruncatedCall,
+            Step::Call("finish", json!({"summary":"done"})),
+        ],
+        &flag,
+    );
+    let passthrough = PassThrough { max_bytes: 60_000 };
+    let ended = session(Session::new(&root, frontier.clone(), &passthrough)).await;
+    assert!(matches!(ended.terminal, Terminal::Completed { .. }));
+    assert_eq!(frontier.requests(), 2);
+    let sent = String::from_utf8(frontier.last_body.lock().unwrap().clone()).unwrap();
+    assert!(sent.contains("Partial"));
+    assert!(!sent.contains("cut-off-id"));
+    let transcript = std::fs::read_to_string(run_dir(&root).join("transcript.jsonl")).unwrap();
+    assert!(!transcript.contains("cut-off-id"));
 }

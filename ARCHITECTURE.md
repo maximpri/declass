@@ -40,7 +40,7 @@ gate** for the frontier and a single **checked client** (`declass-net`) for ever
 
 ### Security review services
 
-`declass-agent::review` owns a private, revision-pinned run-start snapshot and compares it with a
+`declass-agent::review` owns a private, revision-pinned snapshot taken at first execution and compares it with a
 bounded finish-time snapshot. `declass-review` supplies deterministic candidates, imports and
 same-file helper context. Optional LSP references are confined to the workspace and read back
 from the pinned snapshot. `declass-cli::scan` invokes the same engine with an empty baseline for
@@ -254,8 +254,17 @@ steering in place. A message that arrives after the last request of a turn is ha
 **Limits.** Each turn is bounded by the run limits (`limits.frontier_requests`,
 `limits.wall_clock_minutes`) and by what is left of the session's (`session.frontier_requests`,
 `session.wall_clock_minutes`, counting only time the agent works); the stop names the binding
-setting. The provider's own retry deadline is set far out for a session; each turn cuts its request
-off at the turn deadline.
+setting. A task-local clock bounds model requests, retries, tool execution and child work to the
+active deadline. `RequestReserved` charges a logical request before dispatch. Usage entries
+settle reservations on replay, including nested transcripts and security second opinions.
+Outstanding reservations count toward the cap. Older transcripts still count by usage.
+
+**Recovery.** The journal records the original and intended versions with file permissions.
+Interrupted writes and rollback ranges are checked before restoration. An intervening change
+requires an explicit choice tied to the observed version. The operator can inspect pending
+conflicts while planning, but only execution mode can apply a choice. Recovery shares the
+workspace lock, journal and run ID with the parent session. The audit records the operation
+number and decision without file data.
 
 **Undo.** `TurnStart.journal_next` marks where a turn began in the write journal. `Session::undo`
 restores every file written by records from that mark on to its content before the first of them
@@ -667,7 +676,8 @@ file) → identity (`git.author`, else repository `user.name`/`user.email`, else
 recorded in `runs/<id>/git-base` before its first commit → `Git::commit_paths`: `hash-object -w
 --no-filters` per path into a private index read from HEAD, `write-tree`, `commit-tree` (author =
 committer = operator, message on stdin), `update-ref HEAD <new> <old>` (compare-and-swap), then the
-real index entries of those paths only → `git_commit` audit event. Approval is in
+real index entries of those paths only → `git_commit` audit event. If the ref update succeeds
+and the index update fails, the result includes the commit hash and the incomplete index status. Approval is in
 `oversight::review` (`Risk::GitCommit`: `git.commit = "ask"`, or `oversight.approve = "all"`).
 `git_commit` is offered with `ask` only when the run has an approver: `oversight.approve` on, or
 an interactive session (`approve::session_oversight`: a terminal on standard input gives the

@@ -638,31 +638,16 @@ fn release_signers(path: &Path, release_build: bool) -> Check {
     }
 }
 
-/// A key `declass setup` saved: present and owner-only (never shown).
-fn saved_key_check(name: &'static str, role: &str) -> Check {
-    use std::os::unix::fs::PermissionsExt;
-    let path = crate::saved_key_path(role);
-    match std::fs::metadata(&path) {
-        Ok(m) if m.permissions().mode() & 0o077 != 0 => check(
-            name,
-            Status::Fail,
-            format!(
-                "the saved key {} is readable by other users",
-                path.display()
-            ),
-        )
-        .fix(format!("chmod 600 {}", path.display())),
-        Ok(m) if m.len() > 0 => check(
+/// Describe only the path. Listing and model calls have already checked
+/// file permissions and contents via the same credential resolver.
+fn saved_key_check(c: &Config, name: &'static str, role: &str) -> Check {
+    match crate::credentials::saved_key_path(c, role) {
+        Ok(path) => check(
             name,
             Status::Pass,
             format!("saved in {} (value not shown)", path.display()),
         ),
-        _ => check(
-            name,
-            Status::Fail,
-            format!("the saved key {} is missing or empty", path.display()),
-        )
-        .fix("declass setup"),
+        Err(e) => check(name, Status::Fail, e.to_string()).fix("declass setup"),
     }
 }
 
@@ -708,11 +693,21 @@ async fn frontier(c: &Config, online: bool) -> Vec<Check> {
     } else {
         c.str("frontier.api_key_env").unwrap_or_default()
     };
-    let key = std::env::var(&key_env).ok().filter(|k| !k.is_empty());
+    let key = match if plan {
+        Ok(None)
+    } else {
+        crate::credentials::listing_key(c, "frontier")
+    } {
+        Ok(key) => key,
+        Err(e) => {
+            out.push(check("frontier key", Status::Fail, e.to_string()).fix("declass setup"));
+            return out;
+        }
+    };
     out.push(if plan {
         plan_sign_in(&url, dialect)
     } else if c.bool("frontier.api_key_saved").unwrap_or(false) {
-        saved_key_check("frontier key", "frontier")
+        saved_key_check(c, "frontier key", "frontier")
     } else if key_env.is_empty() {
         check(
             "frontier key",
@@ -1218,9 +1213,15 @@ async fn local(c: &Config, online: bool) -> Vec<Check> {
         }
     };
     let key_env = c.str("local.api_key_env").unwrap_or_default();
-    let key = std::env::var(&key_env).ok().filter(|k| !k.is_empty());
+    let key = match crate::credentials::listing_key(c, "local") {
+        Ok(key) => key,
+        Err(e) => {
+            out.push(check("local key", Status::Fail, e.to_string()).fix("declass setup"));
+            return out;
+        }
+    };
     if c.bool("local.api_key_saved").unwrap_or(false) {
-        out.push(saved_key_check("local key", "local"));
+        out.push(saved_key_check(c, "local key", "local"));
     } else if !key_env.is_empty() && key.is_none() {
         out.push(
             check(

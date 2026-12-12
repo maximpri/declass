@@ -729,6 +729,17 @@ mod tests {
     }
 
     #[test]
+    fn truncated_calls_drop_encrypted_replay() {
+        let mut events = STREAM[..8].to_vec();
+        events.push(r#"{"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"}}}"#);
+        let r = assembled(&events);
+        assert_eq!(r.stop, StopReason::Length);
+        assert!(
+            matches!(r.to_item(), Item::Assistant { text, tool_calls, replay: None, reasoning: None } if text == "Reading" && tool_calls.is_empty())
+        );
+    }
+
+    #[test]
     fn incomplete_responses_are_terminal() {
         let r = assembled(&[
             r#"{"type":"response.output_text.delta","output_index":0,"delta":"par"}"#,

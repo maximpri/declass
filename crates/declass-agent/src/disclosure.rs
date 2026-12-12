@@ -289,6 +289,7 @@ impl Disclosure {
                     | AuditEvent::EditorAttachment { .. }
                     | AuditEvent::OperatorMessage { .. }
                     | AuditEvent::GitCommit { .. }
+                    | AuditEvent::RecoveryDecision { .. }
                     | AuditEvent::McpServer { .. }
                     | AuditEvent::McpCall { .. }
                     | AuditEvent::FileWrite { .. }

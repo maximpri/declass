@@ -601,16 +601,22 @@ pub async fn identify(
     None
 }
 
+/// The only credentials that discovery may attach to a loopback endpoint.
+/// Recheck at resume as the manifest lives in the workspace.
+pub fn discovery_key_env(base_url: &str) -> Option<&'static str> {
+    match base_url {
+        "http://127.0.0.1:1337/v1" | "http://127.0.0.1:6767/v1" => Some("JAN_API_KEY"),
+        "http://127.0.0.1:4000/v1" => Some("LITELLM_API_KEY"),
+        _ => None,
+    }
+}
+
 /// Probes `127.0.0.1` on each of `ports` (short timeouts) and returns the
 /// servers that list models. Nothing but loopback is ever contacted.
 pub async fn discover_loopback(ports: &[u16], timeout: Duration) -> Vec<Server> {
     let probes = ports.iter().map(|port| async move {
         let base_url = format!("http://127.0.0.1:{port}/v1");
-        let api_key_env = match port {
-            1337 | 6767 => Some("JAN_API_KEY"),
-            4000 => Some("LITELLM_API_KEY"),
-            _ => None,
-        };
+        let api_key_env = discovery_key_env(&base_url);
         let key = api_key_env
             .and_then(|name| std::env::var(name).ok())
             .filter(|s| !s.is_empty());

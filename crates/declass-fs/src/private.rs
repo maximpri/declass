@@ -125,10 +125,19 @@ pub fn write_private_pinned(
 /// use the same regular-file handle without following a leaf symlink. An
 /// intact log can still be read when its permissions or filesystem are read-only.
 pub fn read_lines_repairing(path: &Path) -> Result<Vec<String>, FsError> {
+    read_complete_lines(path, true)
+}
+
+/// Like [`read_lines_repairing`] but ignores an incomplete tail without changing it.
+pub fn read_lines(path: &Path) -> Result<Vec<String>, FsError> {
+    read_complete_lines(path, false)
+}
+
+fn read_complete_lines(path: &Path, repair: bool) -> Result<Vec<String>, FsError> {
     let flags = (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32;
     let mut file = match OpenOptions::new()
         .read(true)
-        .write(true)
+        .write(repair)
         .custom_flags(flags)
         .open(path)
         .or_else(|e| {
@@ -158,7 +167,7 @@ pub fn read_lines_repairing(path: &Path) -> Result<Vec<String>, FsError> {
     file.read_to_end(&mut bytes)
         .map_err(|e| FsError::io("read", path, e))?;
     let complete = bytes.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
-    if complete < bytes.len() {
+    if repair && complete < bytes.len() {
         file.set_len(complete as u64)
             .map_err(|e| FsError::io("truncate torn tail", path, e))?;
         file.sync_all().map_err(|e| FsError::io("sync", path, e))?;

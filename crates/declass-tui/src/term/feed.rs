@@ -100,8 +100,8 @@ pub struct Feed {
     /// Whether the current attempt showed anything.
     attempt_shown: bool,
     started: Option<Instant>,
-    /// Frontier requests answered since work began.
-    requests: u64,
+    /// Frontier requests charged since work began.
+    requests: declass_agent::transcript::RequestCounter,
     out_bytes: usize,
     activity: Activity,
     /// Tool calls of the last response still running, in order.
@@ -125,7 +125,7 @@ impl Feed {
             response_text: false,
             attempt_shown: false,
             started: None,
-            requests: 0,
+            requests: Default::default(),
             out_bytes: 0,
             activity: Activity::Waiting,
             running: VecDeque::new(),
@@ -150,7 +150,7 @@ impl Feed {
     /// Work starts (a turn, or a run): the status counts from `now`.
     pub fn begin(&mut self, now: Instant) {
         self.started = Some(now);
-        self.requests = 0;
+        self.requests = Default::default();
         self.out_bytes = 0;
         self.activity = Activity::Waiting;
         self.running.clear();
@@ -284,6 +284,7 @@ impl Feed {
 
     /// A transcript entry: its progress lines.
     pub fn entry(&mut self, entry: &Entry) -> Vec<String> {
+        self.requests.observe(entry);
         let mut shown = None;
         match entry {
             Entry::Item {
@@ -325,7 +326,6 @@ impl Feed {
                     None => Activity::Waiting,
                 };
             }
-            Entry::Usage { .. } => self.requests += 1,
             _ => {}
         }
         super::words::progress(
@@ -365,7 +365,7 @@ impl Feed {
             },
             Activity::Running(what) => format!("running {what}"),
         };
-        let requests = match self.requests {
+        let requests = match self.requests.total() {
             1 => "1 request".to_owned(),
             n => format!("{n} requests"),
         };

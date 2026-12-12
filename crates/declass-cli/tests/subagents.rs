@@ -922,6 +922,15 @@ async fn an_interrupt_stops_the_sub_agent_and_its_command_at_once() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_crash_mid_sub_agent_rolls_its_writes_back_on_resume() {
+    crash_mid_sub_agent(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn child_conflict_blocks_recovery_of_the_whole_batch_before_resume() {
+    crash_mid_sub_agent(true).await;
+}
+
+async fn crash_mid_sub_agent(with_conflict: bool) {
     let f = fixture(false);
     f.frontier.script(
         "PARENT",
@@ -954,6 +963,35 @@ async fn a_crash_mid_sub_agent_rolls_its_writes_back_on_resume() {
     drop(gated);
     assert!(f.ws.join("src/export/helper.rs").exists());
     assert!(subagent_ends(&f.entries()).is_empty());
+
+    if with_conflict {
+        use declass_agent::journal::{self, Decision};
+        // The second write reached disk but its applied marker did not.
+        // Neither file should be rolled back before resolving the first.
+        let log = f.run_dir.join("writes.jsonl");
+        let lines = declass_fs::private::read_lines(&log).unwrap();
+        assert_eq!(lines.len(), 4);
+        std::fs::write(&log, format!("{}\n", lines[..3].join("\n"))).unwrap();
+        let helper = f.ws.join("src/export/helper.rs");
+        let module = f.ws.join("src/export/mod.rs");
+        let interrupted = std::fs::read(&module).unwrap();
+        std::fs::write(&helper, b"operator change").unwrap();
+        let blocked = Frontier::default();
+        let gated = f.gated(&blocked, "m");
+        let (terminal, _) = f.run(&cfg, &gated, true).await;
+        assert!(
+            matches!(&terminal,Terminal::Failed {reason} if reason.contains("declass recover")),
+            "{terminal:?}"
+        );
+        assert!(blocked.bodies().is_empty());
+        assert_eq!(std::fs::read(&helper).unwrap(), b"operator change");
+        assert_eq!(std::fs::read(&module).unwrap(), interrupted);
+        let conflicts = journal::conflicts(&f.run_dir, &f.ws).unwrap();
+        assert_eq!(conflicts.len(), 1);
+        assert_eq!(conflicts[0].path, PathBuf::from("src/export/helper.rs"));
+        journal::resolve(&f.run_dir, &f.ws, conflicts[0].operation, Decision::Restore).unwrap();
+        assert!(!helper.exists());
+    }
 
     // Resume: the sub-agent is ended, its writes rolled back, and the parent
     // re-decides that step.
@@ -1006,12 +1044,12 @@ async fn a_crash_mid_sub_agent_rolls_its_writes_back_on_resume() {
             PathBuf::from("src/export/mod.rs")
         ]
     );
-    // What it sent before the crash still counts.
+    // Both completed requests and the third, in flight at the crash, count.
     assert_eq!(stats.subagents.children, 1);
-    assert_eq!(stats.subagents.requests, 2);
-    assert_eq!(stats.frontier_requests(), 4);
+    assert_eq!(stats.subagents.requests, 3);
+    assert_eq!(stats.frontier_requests(), 5);
     assert!(f.events().iter().any(|e| matches!(e,
-        AuditEvent::SubagentEnd { outcome, requests: 2, .. } if outcome == "failed")));
+        AuditEvent::SubagentEnd { outcome, requests: 3, .. } if outcome == "failed")));
     assert!(matches!(
         verify(&f.log).unwrap(),
         Verification::Intact { .. }

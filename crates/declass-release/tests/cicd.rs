@@ -249,3 +249,122 @@ fn unsigned_worker_rejects_wrong_binary_version_before_help_or_sbom() {
     assert!(!f.out.join("BUILDINFO.txt").exists());
     assert!(!f.out.join("declass-1.2.3.cdx.json").exists());
 }
+
+#[test]
+fn qualification_refuses_a_dirty_tree_and_does_not_claim_partial_success() {
+    let f = Fixture::new();
+    let script = "tools/qualify.sh";
+    fs::copy(repository().join(script), f.repo.join(script)).unwrap();
+    let dirty = f.command(script).output().unwrap();
+    assert!(!dirty.status.success());
+    assert!(text(&dirty).contains("clean"), "{}", text(&dirty));
+    assert!(!f.activity.exists());
+    commit_fixture(&f);
+    let stopped = f.command(script).output().unwrap();
+    assert!(!stopped.status.success());
+    let rev = Command::new("git")
+        .current_dir(&f.repo)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .unwrap();
+    let reports = f.repo.join("dist/qualification").join(text(&rev).trim());
+    let run = fs::read_dir(reports)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let summary = fs::read_to_string(run.join("results.tsv")).unwrap();
+    assert!(summary.contains("gate\t97"), "{summary}");
+    assert!(!run.join("passed").exists());
+}
+
+fn commit_fixture(f: &Fixture) {
+    for args in [
+        &["add", "."][..],
+        &[
+            "-c",
+            "user.name=CI fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            "qualify",
+        ],
+    ] {
+        assert!(
+            Command::new("git")
+                .current_dir(&f.repo)
+                .args(args)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+}
+
+#[test]
+fn qualification_records_each_check_under_the_exact_revision() {
+    let f = Fixture::new();
+    let script = "tools/qualify.sh";
+    fs::copy(repository().join(script), f.repo.join(script)).unwrap();
+    fs::write(f.repo.join(".gitignore"), "/dist/\n/target/\n").unwrap();
+    for name in [
+        "gate.sh",
+        "fuzz.sh",
+        "linux-check.sh",
+        "release-platform-check.sh",
+    ] {
+        executable(&f.repo.join("tools").join(name), r#"echo "$@""#);
+    }
+    executable(
+        &f.repo.join("cicd.sh"),
+        r#"[ "$1 $2 $3 $4" = "build --targets host --out" ]
+mkdir "$5""#,
+    );
+    commit_fixture(&f);
+    let output = f.command(script).output().unwrap();
+    assert!(output.status.success(), "{}", text(&output));
+    let rev = Command::new("git")
+        .current_dir(&f.repo)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .unwrap();
+    let rev = text(&rev);
+    let dir = fs::read_dir(f.repo.join("dist/qualification").join(rev.trim()))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    assert_eq!(
+        fs::read_to_string(dir.join("passed")).unwrap(),
+        format!("{} x86_64-unknown-linux-gnu\n", rev.trim())
+    );
+    let summary = fs::read_to_string(dir.join("results.tsv")).unwrap();
+    let checks: Vec<_> = summary
+        .lines()
+        .skip(1)
+        .map(|s| s.split('\t').next().unwrap())
+        .collect();
+    assert_eq!(
+        checks,
+        [
+            "gate",
+            "fuzz",
+            "linux",
+            "linux-amd64",
+            "linux-arm64",
+            "package"
+        ]
+    );
+    assert!(dir.join("unsigned").is_dir());
+    assert!(summary.contains("tools/fuzz.sh 60"));
+    for arch in ["amd64", "arm64"] {
+        assert!(summary.contains(&format!("--platform linux/{arch} --rust 1.90.0")));
+    }
+}

@@ -284,6 +284,7 @@ async fn history_reaches_the_frontier_only_through_the_boundary() {
         })
         .collect();
     assert!(events.contains(&AuditEvent::GitCommit {
+        index_updated: Some(true),
         hash: head,
         paths: vec!["src/report.rs".into()],
     }));

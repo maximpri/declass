@@ -141,3 +141,55 @@ fn retention_is_read_only_and_purge_respects_active_runs_and_forensic_state() {
     }
     assert!(run(&f, &["audit", "check"]).status.success());
 }
+
+#[test]
+fn recovery_is_offline_respects_planning_and_keeps_audit_verifiable() {
+    use declass_agent::transcript::{Entry, Transcript};
+    use std::fs;
+    let f = fixture();
+    let dir = f.ws.join(".declass/runs/r1");
+    let transcript = Transcript::open(&dir).unwrap();
+    transcript
+        .append(&Entry::PlanMode { enabled: true })
+        .unwrap();
+    fs::create_dir(dir.join("writes")).unwrap();
+    fs::write(dir.join("writes/2.before"), "original content").unwrap();
+    fs::write(
+        dir.join("writes.jsonl"),
+        "{\"state\":\"pending\",\"n\":2,\"path\":\"notes\",\"existed\":true}\n",
+    )
+    .unwrap();
+    let file = f.ws.join("notes");
+    fs::write(&file, "operator change").unwrap();
+    let audit = fs::read(&f.log).unwrap();
+    let help = run(&f, &["recover", "--help"]);
+    assert!(help.status.success(), "{help:?}");
+    assert!(String::from_utf8_lossy(&help.stdout).contains("--keep-current"));
+    let listed = run(&f, &["recover", "r1"]);
+    assert!(listed.status.success(), "{listed:?}");
+    assert!(String::from_utf8_lossy(&listed.stdout).contains("notes"));
+    let args = ["recover", "r1", "--restore", "2"];
+    let refused = run(&f, &args);
+    assert!(!refused.status.success());
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("planning"),
+        "{refused:?}"
+    );
+    assert_eq!(fs::read_to_string(&file).unwrap(), "operator change");
+    assert_eq!(audit, fs::read(&f.log).unwrap());
+    transcript
+        .append(&Entry::PlanMode { enabled: false })
+        .unwrap();
+    let restored = run(&f, &args);
+    assert!(restored.status.success(), "{restored:?}");
+    assert_eq!(fs::read_to_string(&file).unwrap(), "original content");
+    assert!(!run(&f, &args).status.success());
+    let log = fs::read_to_string(&f.log).unwrap();
+    assert!(
+        log.contains("recovery_decision")
+            && !log.contains("notes")
+            && !log.contains("original content")
+    );
+    let verified = run(&f, &["audit", "verify", "r1"]);
+    assert!(verified.status.success(), "{verified:?}");
+}

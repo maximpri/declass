@@ -26,7 +26,7 @@ pub struct Settings {
     pub rules_only: bool,
     pub second: Option<Arc<declass_boundary::review::SecondReviewer>>,
     pub max_second_candidates: usize,
-    /// The local model reviews every changed file at finish
+    /// The local model reviews a bounded set of changed files at finish
     /// (`review.local_diff`), whether or not the rule review is on.
     pub local_diff: bool,
     pub lsp: Option<Arc<declass_lsp::Lsp>>,
@@ -57,9 +57,18 @@ struct File {
     digest: String,
     source: Option<String>,
 }
+#[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+enum Omission {
+    TooLarge,
+    Unreadable,
+}
 #[derive(Default, Serialize, Deserialize, PartialEq, Eq)]
 struct Snapshot {
     files: BTreeMap<PathBuf, File>,
+    #[serde(default)]
+    omitted: BTreeMap<PathBuf, Omission>,
+    #[serde(default)]
+    truncated: bool,
     /// A cap, I/O failure, invalid UTF-8 or a symlink. Never called a clean scan.
     incomplete: bool,
     excluded_directories: usize,
@@ -75,6 +84,7 @@ fn snapshot(workspace: &Path) -> Snapshot {
     let (mut entries, mut bytes) = (0, 0);
     while let Some(dir) = todo.pop() {
         let Ok(list) = std::fs::read_dir(workspace.join(&dir)) else {
+            out.truncated = true;
             out.incomplete = true;
             continue;
         };
@@ -82,12 +92,14 @@ fn snapshot(workspace: &Path) -> Snapshot {
         let mut list: Vec<_> = list.take(MAX_ENTRIES.saturating_sub(entries) + 1).collect();
         entries += list.len();
         if entries > MAX_ENTRIES {
+            out.truncated = true;
             out.incomplete = true;
             break;
         }
         list.sort_by_key(|e| e.as_ref().ok().map(|e| e.file_name()));
         for entry in list {
             let Ok(entry) = entry else {
+                out.truncated = true;
                 out.incomplete = true;
                 continue;
             };
@@ -100,6 +112,7 @@ fn snapshot(workspace: &Path) -> Snapshot {
                 continue;
             }
             let Ok(kind) = entry.file_type() else {
+                out.omitted.insert(rel, Omission::Unreadable);
                 out.incomplete = true;
                 continue;
             };
@@ -122,18 +135,26 @@ fn snapshot(workspace: &Path) -> Snapshot {
                 continue;
             }
             if !kind.is_file() {
+                out.omitted.insert(rel, Omission::Unreadable);
                 out.incomplete = true;
                 continue;
             }
             let content = match declass_fs::read_file(workspace, &rel, MAX_FILE) {
                 Ok(b) => b,
                 Err(_) => {
+                    let reason = if entry.metadata().is_ok_and(|m| m.len() > MAX_FILE) {
+                        Omission::TooLarge
+                    } else {
+                        Omission::Unreadable
+                    };
+                    out.omitted.insert(rel, reason);
                     out.incomplete = true;
                     continue;
                 }
             };
             bytes += content.len();
             if bytes > MAX_BYTES {
+                out.truncated = true;
                 out.incomplete = true;
                 return out;
             }
@@ -237,6 +258,141 @@ pub struct Reviewed {
     pub text: String,
 }
 
+struct LocalInventory {
+    changes: BTreeMap<PathBuf, (String, String)>,
+    changed: BTreeSet<PathBuf>,
+    excluded: BTreeSet<PathBuf>,
+    unavailable: BTreeSet<PathBuf>,
+    partial: bool,
+    directories: usize,
+}
+
+fn local_inventory(
+    baseline: Option<&Baseline>,
+    workspace: &Path,
+    run_dir: &Path,
+    stopped: &impl Fn() -> bool,
+) -> LocalInventory {
+    // Use the pre-execution tree, including dirty files and files touched
+    // only by commands. Journaled writes supplement capped/legacy snapshots.
+    let mut changes = BTreeMap::new();
+    let mut excluded = BTreeSet::new();
+    let mut unavailable = BTreeSet::new();
+    let mut partial = baseline.is_none();
+    let mut changed = BTreeSet::new();
+    let mut directories = 0;
+    if let Some(base) = baseline {
+        let old = &base.snapshot;
+        let new = snapshot(workspace);
+        partial |= old.incomplete || new.incomplete;
+        directories = old.excluded_directories.max(new.excluded_directories);
+        let paths: BTreeSet<_> = old
+            .files
+            .keys()
+            .chain(new.files.keys())
+            .chain(old.omitted.keys())
+            .chain(new.omitted.keys())
+            .collect();
+        for path in paths {
+            let before = old.files.get(path);
+            let after = new.files.get(path);
+            if let Some(reason) = new.omitted.get(path).or_else(|| old.omitted.get(path)) {
+                if *reason == Omission::TooLarge {
+                    excluded.insert(path.clone());
+                } else {
+                    unavailable.insert(path.clone());
+                }
+                if !matches!(reason, Omission::Unreadable)
+                    && old.omitted.contains_key(path) != new.omitted.contains_key(path)
+                    && !old.truncated
+                    && !new.truncated
+                {
+                    changed.insert(path.clone());
+                }
+                continue;
+            }
+            if before == after {
+                continue;
+            }
+            // Missing from a capped walk is not proof of creation or deletion.
+            if (before.is_none() && old.truncated) || (after.is_none() && new.truncated) {
+                unavailable.insert(path.clone());
+                continue;
+            }
+            changed.insert(path.clone());
+            let text = |file: Option<&File>| file.map_or(Some(String::new()), |f| f.source.clone());
+            match (text(before), text(after)) {
+                (Some(a), Some(b)) if !a.contains('\0') && !b.contains('\0') => {
+                    changes.insert(path.clone(), (a, b));
+                }
+                _ => {
+                    excluded.insert(path.clone());
+                }
+            }
+        }
+    }
+    // A legacy run, a capped walk or a deliberately excluded directory
+    // may still have a usable journal entry. Limit the supplemental input
+    // too, and never substitute a mid-run edit for a known original.
+    if partial || directories > 0 {
+        let mut bytes = 0;
+        for w in crate::journal::written(run_dir) {
+            let path = w.path;
+            if changes.contains_key(&path)
+                || excluded.contains(&path)
+                || baseline.is_some_and(|base| base.snapshot.files.contains_key(&path))
+            {
+                continue;
+            }
+            if bytes >= MAX_BYTES || stopped() {
+                partial = true;
+                break;
+            }
+            let before = w.before.as_ref().map(|p| {
+                let rel = p.strip_prefix(run_dir).ok()?;
+                declass_fs::read_file(run_dir, rel, MAX_FILE).ok()
+            });
+            let (before, after) = match (
+                before,
+                declass_fs::read_optional(workspace, &path, MAX_FILE),
+            ) {
+                (Some(None), _) | (_, Err(_)) => {
+                    unavailable.insert(path);
+                    continue;
+                }
+                (a, Ok(b)) => (a.flatten(), b),
+            };
+            bytes += before.as_ref().map_or(0, Vec::len) + after.as_ref().map_or(0, Vec::len);
+            if before == after {
+                continue;
+            }
+            unavailable.remove(&path);
+            changed.insert(path.clone());
+            let text = |b: Option<Vec<u8>>| {
+                String::from_utf8(b.unwrap_or_default())
+                    .ok()
+                    .filter(|s| !s.contains('\0'))
+            };
+            match (text(before), text(after)) {
+                (Some(a), Some(b)) => {
+                    changes.insert(path, (a, b));
+                }
+                _ => {
+                    excluded.insert(path);
+                }
+            }
+        }
+    }
+    LocalInventory {
+        changes,
+        changed,
+        excluded,
+        unavailable,
+        partial,
+        directories,
+    }
+}
+
 /// The local review of this run's changes (`review.local_diff`): advisory
 /// findings (data exfiltration, logging of secrets or personal data, removed
 /// checks, backdoors) for the finish summary. At most `max_files` files; the
@@ -244,22 +400,32 @@ pub struct Reviewed {
 /// sensitive file only the kind and line of a finding are shown, never the
 /// model's explanation, which could quote its data.
 pub(crate) fn local_diff(
+    baseline: Option<&Baseline>,
     workspace: &Path,
     run_dir: &Path,
     presenter: &dyn Presenter,
     max_files: usize,
     stopped: impl Fn() -> bool,
 ) -> Option<String> {
-    let changed = crate::changes::originals(workspace, run_dir);
-    if changed.is_empty() {
+    let LocalInventory {
+        changes,
+        changed,
+        excluded,
+        mut unavailable,
+        partial,
+        directories,
+    } = local_inventory(baseline, workspace, run_dir, &stopped);
+    if changed.is_empty() && !partial {
         return None;
     }
     let mut lines = Vec::new();
-    let (mut reviewed, mut unavailable) = (0usize, 0usize);
-    for (path, before, after) in changed.iter().take(max_files) {
+    let mut reviewed = 0usize;
+    let mut attempted = 0usize;
+    for (path, (before, after)) in changes.iter().take(max_files) {
         if stopped() {
             break;
         }
+        attempted += 1;
         match presenter.review_diff_local(path, before, after)? {
             Ok(findings) => {
                 reviewed += 1;
@@ -279,27 +445,45 @@ pub(crate) fn local_diff(
                     });
                 }
             }
-            Err(_) => unavailable += 1,
+            Err(_) => {
+                unavailable.insert(path.clone());
+            }
         }
     }
-    let skipped = changed.len().saturating_sub(reviewed + unavailable);
-    let mut text = if lines.is_empty() {
-        format!("Local review: no concerns in {reviewed} changed file(s).")
+    let skipped = changes.len() - attempted;
+    let coverage = if directories > 0
+        || partial
+        || skipped > 0
+        || !unavailable.is_empty()
+        || !excluded.is_empty()
+    {
+        "partial"
     } else {
-        format!(
-            "Local review (advisory) of {reviewed} changed file(s):\n{}",
-            lines.join("\n")
-        )
+        "complete"
     };
-    if unavailable > 0 {
+    let excluded_changes = excluded.intersection(&changed).count();
+    let unavailable_changes = unavailable.intersection(&changed).count();
+    let unknown = excluded.len() + unavailable.len() - excluded_changes - unavailable_changes;
+    let mut text = format!(
+        "Local review (advisory, {coverage}) found {} changed files. {reviewed} reviewed, {excluded_changes} excluded by size or format, {unavailable_changes} unavailable, {skipped} skipped by limits.",
+        changed.len()
+    );
+    if unknown > 0 {
         text.push_str(&format!(
-            "\n({unavailable} file(s) could not be reviewed locally.)"
+            " Changes could not be determined for {unknown} additional paths."
         ));
     }
-    if skipped > 0 {
+    if directories > 0 {
         text.push_str(&format!(
-            "\n({skipped} more changed file(s) were not reviewed.)"
+            " {directories} build or dependency directories excluded from the workspace scan."
         ));
+    }
+    if partial {
+        text.push_str(" The workspace inventory was incomplete. Change counts are lower bounds.");
+    }
+    if !lines.is_empty() {
+        text.push('\n');
+        text.push_str(&lines.join("\n"));
     }
     Some(text)
 }
@@ -736,6 +920,90 @@ mod tests {
         }
     }
     const BAD: &str = "import requests\nrequests.get(url, verify=False)\n";
+
+    #[test]
+    fn local_review_includes_dirty_start_command_edits_deletion_and_skips() {
+        struct Local;
+        impl Presenter for Local {
+            fn present(&self, _: &Source, _: &[u8]) -> String {
+                unreachable!()
+            }
+            fn review_diff_local(
+                &self,
+                path: &Path,
+                before: &str,
+                after: &str,
+            ) -> Option<Result<Vec<declass_boundary::local::DiffFinding>, String>> {
+                match path.to_str().unwrap() {
+                    "a.py" => assert_eq!((before, after), ("dirty", "changed")),
+                    "b.py" => assert_eq!((before, after), ("deleted", "")),
+                    "new.py" => assert_eq!((before, after), ("", "created")),
+                    _ => panic!("unexpected review"),
+                }
+                Some(Ok(vec![]))
+            }
+        }
+        let (_d, ws, run, _) = setup();
+        std::fs::write(ws.join("a.py"), "dirty").unwrap();
+        std::fs::write(ws.join("b.py"), "deleted").unwrap();
+        let base = Baseline::open(&ws, &run, false, None).unwrap();
+        std::fs::write(ws.join("a.py"), "intermediate command change").unwrap();
+        crate::journal::WriteJournal::open(&run)
+            .unwrap()
+            .write(
+                &ws,
+                Path::new("a.py"),
+                b"changed",
+                &declass_fs::Precondition::Any,
+            )
+            .unwrap();
+        std::fs::remove_file(ws.join("b.py")).unwrap();
+        std::fs::write(ws.join("new.py"), "created").unwrap();
+        std::fs::write(ws.join("binary.dat"), [0xff]).unwrap();
+        let text = local_diff(Some(&base), &ws, &run, &Local, 8, || false).unwrap();
+        assert!(
+            text.contains("4 changed")
+                && text.contains("3 reviewed")
+                && text.contains("1 excluded")
+                && text.contains("partial"),
+            "{text}"
+        );
+        let text = local_diff(Some(&base), &ws, &run, &Local, 1, || false).unwrap();
+        assert!(text.contains("2 skipped"), "{text}");
+    }
+
+    #[test]
+    fn local_inventory_marks_unobserved_paths_and_uses_legacy_journal() {
+        let (_d, ws, run, _) = setup();
+        let file = ws.join("a.py");
+        std::fs::write(&file, "original").unwrap();
+        let base = Baseline::open(&ws, &run, false, None).unwrap();
+        crate::journal::WriteJournal::open(&run)
+            .unwrap()
+            .write(
+                &ws,
+                Path::new("a.py"),
+                b"changed",
+                &declass_fs::Precondition::Any,
+            )
+            .unwrap();
+        let legacy = local_inventory(None, &ws, &run, &|| false);
+        assert!(legacy.partial);
+        assert_eq!(
+            legacy.changes[Path::new("a.py")],
+            ("original".into(), "changed".into())
+        );
+        std::fs::remove_file(&file).unwrap();
+        std::os::unix::fs::symlink("absent", &file).unwrap();
+        let now = local_inventory(Some(&base), &ws, &run, &|| false);
+        assert!(now.partial && now.unavailable.contains(Path::new("a.py")));
+        assert!(
+            now.changes.is_empty(),
+            "an unobservable path is not a deletion"
+        );
+        let legacy = local_inventory(None, &ws, &run, &|| false);
+        assert!(legacy.changes.is_empty());
+    }
 
     #[test]
     fn host_inventory_and_deleted_authorization_checks_are_compared_to_the_baseline() {

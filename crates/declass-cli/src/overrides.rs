@@ -96,7 +96,7 @@ pub(crate) fn check(cfg: &Config, m: &RunManifest) -> Result<()> {
         cfg.allows("local.base_url", &text(&local.base_url))?;
         cfg.allows("local.model", &text(&local.model))?;
     }
-    Ok(())
+    crate::credentials::verify(cfg, m)
 }
 
 #[cfg(test)]
@@ -136,6 +136,7 @@ mod tests {
 
     fn manifest(cfg: &Config, mode: Mode) -> RunManifest {
         RunManifest {
+            providers: None,
             run_id: "r".into(),
             mode,
             objective: "task".into(),
@@ -274,5 +275,72 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(e.contains("clearance.required"), "{e}");
+    }
+
+    #[test]
+    fn resumed_credentials_are_bound_to_the_original_provider() {
+        let (_dir, cfg) = config(
+            "[frontier]\nbase_url='https://Example.com:443/v1/'\napi_key_env='ORIGINAL'\n",
+            "",
+            None,
+        );
+        let mut m = manifest(&cfg, Mode::Passthrough);
+        m.frontier_url = "https://example.com/v1".into();
+        let m = m.bind(&cfg).unwrap();
+        check(&cfg, &m).unwrap();
+        let (_dir, other) = config(
+            "[frontier]\nbase_url='https://example.com/v2'\napi_key_env='OTHER'\n",
+            "",
+            None,
+        );
+        assert!(
+            check(&other, &m)
+                .unwrap_err()
+                .to_string()
+                .contains("different endpoint")
+        );
+        let (_dir, rotated) = config(
+            "[frontier]\nbase_url='https://example.com/v1'\napi_key_env='OTHER'\n",
+            "",
+            None,
+        );
+        assert!(
+            check(&rotated, &m)
+                .unwrap_err()
+                .to_string()
+                .contains("credential source")
+        );
+        let mut legacy = m;
+        legacy.providers = None;
+        check(&cfg, &legacy).unwrap();
+        assert!(check(&other, &legacy).is_err());
+    }
+
+    #[test]
+    fn discovery_does_not_inherit_the_local_credential_or_trust_manifest_variable_names() {
+        let (_dir, cfg) = config(
+            "[local]\nbase_url='http://127.0.0.1:4000/v1'\napi_key_env='TEST_LOCAL'\n",
+            "",
+            None,
+        );
+        let mut m = manifest(&cfg, Mode::TopClearance);
+        let mut local = LocalOverride {
+            base_url: "http://127.0.0.1:8080/v1".into(),
+            model: "test".into(),
+            api_key_env: None,
+        };
+        let mut pc = declass_provider::ProviderConfig::new(
+            &local.base_url,
+            &local.model,
+            declass_provider::Role::Local {
+                allowlist: Vec::new(),
+                allow_plaintext: false,
+            },
+        );
+        crate::local_credential(&cfg, &mut pc, Some(&local)).unwrap();
+        assert!(pc.api_key_env.is_none() && pc.token.is_none());
+        local.api_key_env = Some("TEST_LOCAL".into());
+        m.local = Some(local);
+        assert!(check(&cfg, &m).is_err());
     }
 }

@@ -1022,6 +1022,7 @@ mod tests {
             classes: HashMap::new(),
             interactive: false,
             planning: false,
+            executed: false,
             steering: None,
             exchange: 0,
             child: None,

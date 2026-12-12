@@ -298,6 +298,9 @@ learned from sensitive data"
         let mut asked = 0;
         let mut held = Vec::new();
         for f in files {
+            if crate::model::Clock::current().is_some_and(|c| c.stopped()) {
+                return;
+            }
             let path = Path::new(f);
             if self.is_sensitive(path) || self.is_fixture(path) || fixture_path(path) {
                 continue;

@@ -419,9 +419,11 @@ async fn commits_follow_the_rules_and_leave_diff_rollback_and_resume_intact() {
         .into_iter()
         .filter_map(|l| match l {
             Line::Event(e) => match e.event {
-                declass_boundary::audit::AuditEvent::GitCommit { hash, paths } => {
-                    Some((hash, paths))
-                }
+                declass_boundary::audit::AuditEvent::GitCommit {
+                    hash,
+                    paths,
+                    index_updated: Some(true),
+                } => Some((hash, paths)),
                 _ => None,
             },
             Line::Request(_) => None,
@@ -447,8 +449,10 @@ async fn commits_follow_the_rules_and_leave_diff_rollback_and_resume_intact() {
     )
     .unwrap();
     std::fs::write(r.ws.join("src/pay.rs"), "half-written").unwrap();
-    let restored = WriteJournal::recover(&r.run, &r.ws).unwrap();
-    assert_eq!(restored, vec![PathBuf::from("src/pay.rs")]);
+    // Legacy records require an explicit decision without a verified hash.
+    assert!(WriteJournal::recover(&r.run, &r.ws).is_err());
+    declass_agent::journal::resolve(&r.run, &r.ws, 99, declass_agent::journal::Decision::Restore)
+        .unwrap();
     assert!(!sh(&r, &["status", "--porcelain"], &[]).contains("src/pay.rs"));
 
     // Resume: a new journal (a new process) still knows what the run wrote,
@@ -527,4 +531,59 @@ async fn git_through_a_command_points_at_the_git_tools() {
     let out = call(&mut c, "run_command", json!({"command": "git log -p"})).await;
     assert!(out.contains("use the git_status, git_log"), "{out}");
     assert!(!out.contains(KEY), "{out}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn locked_index_after_commit_keeps_the_base_and_the_audit_receipt() {
+    let r = repo();
+    let p = PassThrough { max_bytes: 60_000 };
+    let mut journal = WriteJournal::open(&r.run).unwrap();
+    let tools = GitTools {
+        commit: true,
+        author: Some(operator()),
+        user_files: vec![],
+    };
+    let audit_path = r.run.join("audit.jsonl");
+    let audit = AuditHandle::new(AuditLog::open(&audit_path).unwrap());
+    let mut c = ctx(&r, &p, &mut journal, &tools, Some(&audit));
+    let base = r.git.head(&r.ws).unwrap().unwrap();
+    call(
+        &mut c,
+        "write_file",
+        json!({"path":"a.rs","content":"hello"}),
+    )
+    .await;
+    write(&r, ".git/index.lock", "busy");
+    let commit = call(&mut c, "git_commit", json!({"message":"save"})).await;
+    let head = r.git.head(&r.ws).unwrap().unwrap();
+    assert_ne!(head, base);
+    assert!(
+        commit.starts_with("committed")
+            && commit.contains(&head)
+            && commit.contains("Do not retry"),
+        "{commit}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(r.run.join("git-base")).unwrap(),
+        base
+    );
+    let again = call(&mut c, "git_commit", json!({"message":"save again"})).await;
+    assert!(again.contains("nothing to commit"), "{again}");
+    assert_eq!(r.git.head(&r.ws).unwrap().unwrap(), head);
+    let commits: Vec<_> = declass_boundary::audit::read(&audit_path)
+        .unwrap()
+        .into_iter()
+        .filter_map(|l| match l {
+            Line::Event(e) => match e.event {
+                declass_boundary::audit::AuditEvent::GitCommit {
+                    hash,
+                    paths,
+                    index_updated,
+                } => Some((hash, paths, index_updated)),
+                _ => None,
+            },
+            Line::Request(_) => None,
+        })
+        .collect();
+    assert_eq!(commits, [(head, vec!["a.rs".to_owned()], Some(false))]);
 }

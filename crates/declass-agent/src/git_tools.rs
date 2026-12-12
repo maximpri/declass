@@ -756,6 +756,7 @@ user.email in git configuration",
         })?;
     ctx.record(AuditEvent::GitCommit {
         hash: done.hash.clone(),
+        index_updated: Some(done.index_updated),
         paths: paths
             .iter()
             .map(|p| ctx.presenter.redact_known_path(p))
@@ -769,6 +770,15 @@ user.email in git configuration",
         if paths.len() == 1 { "" } else { "s" },
         paths.join(", ")
     );
+    if !done.index_updated {
+        let warning = format!(
+            "warning: commit {} was published but the Git index could not be updated. Do not retry the commit. Inspect staged changes and reconcile the index for the committed paths.",
+            done.hash
+        );
+        eprintln!("{warning}");
+        out.push_str(&warning);
+        out.push('\n');
+    }
     if !skipped.is_empty() {
         out.push_str(&format!("not committed: {}\n", skipped.join(", ")));
     }

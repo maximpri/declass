@@ -461,6 +461,9 @@ mod tests {
         let r = a.finish("m", None).unwrap();
         assert_eq!(r.stop, StopReason::Length);
         assert!(!r.stop.allows_tools());
+        assert!(
+            matches!(r.to_item(), Item::Assistant { text, tool_calls, replay: None, reasoning: None } if !text.is_empty() && tool_calls.is_empty())
+        );
     }
 
     #[test]

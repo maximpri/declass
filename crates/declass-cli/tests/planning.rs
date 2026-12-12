@@ -408,6 +408,14 @@ async fn resuming_a_saved_plan_defers_pending_recovery_until_explicit_off() {
         "pending execution recovery must prevent re-entering planning"
     );
     assert!(!s.is_planning());
+    // This legacy operation has no after-image digest.
+    declass_agent::journal::resolve(
+        &f.cfg.run_dir,
+        &f.ws,
+        1,
+        declass_agent::journal::Decision::Restore,
+    )
+    .unwrap();
     f.frontier.script([
         ("read_file", json!({"path":"original.txt"})),
         ("reply", json!({"message":"Recovery complete."})),

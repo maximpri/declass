@@ -634,7 +634,16 @@ impl Wizard {
     }
 
     pub fn key(&mut self, key: KeyEvent) {
-        if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+        let interrupt =
+            key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL);
+        if self.step == Step::Saving {
+            return;
+        }
+        if self.step == Step::Saved && (interrupt || key.code == KeyCode::Char('q')) {
+            self.enter();
+            return;
+        }
+        if interrupt {
             self.outcome = Some(Outcome::Cancelled);
             return;
         }
@@ -647,7 +656,7 @@ impl Wizard {
             return;
         }
         match key.code {
-            KeyCode::Char('q') if self.step != Step::Saving => {
+            KeyCode::Char('q') => {
                 self.outcome = Some(Outcome::Cancelled);
             }
             KeyCode::Up | KeyCode::Char('k') if self.step == Step::Review => {
@@ -1931,6 +1940,17 @@ mod tests {
         press(&mut w, KeyCode::Enter);
         let local = fake.saved.lock().unwrap().clone().unwrap().local.unwrap();
         assert_eq!(local.model, "Org/Some-27B-q4");
+    }
+
+    #[test]
+    fn leaving_the_saved_screen_reports_committed_state() {
+        let (mut w, _) = wizard();
+        for _ in 0..5 {
+            press(&mut w, KeyCode::Enter);
+        }
+        assert!(screen(&w).contains("Saved."));
+        press(&mut w, KeyCode::Char('q'));
+        assert!(matches!(w.outcome(), Some(Outcome::Saved { .. })));
     }
 
     #[test]

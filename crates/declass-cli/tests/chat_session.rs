@@ -1150,3 +1150,36 @@ fn positional_plan_task_starts_restricted_and_records_choice_before_session_star
     let (code, output) = chat.finish();
     assert_eq!(code, 0, "{output}");
 }
+
+#[test]
+fn resume_rejects_conflicting_arguments_before_changing_session_state() {
+    let e = env();
+    let f = Frontier::start();
+    f.script(vec![Step::Call(
+        "reply",
+        json!({"message":"session opened"}),
+    )]);
+    let mut chat = Chat::start(chat_command(&e, &f, &["--", "start"]));
+    chat.wait_for("session opened", 1);
+    chat.send("/quit");
+    assert_eq!(chat.finish().0, 0);
+    let id = only_run_id(&e);
+    let path =
+        e.ws.join(".declass/runs")
+            .join(&id)
+            .join("transcript.jsonl");
+    let saved = std::fs::read(&path).unwrap();
+    for (flag, value) in [
+        ("--mode", "local-only"),
+        ("--frontier-model", "other"),
+        ("--frontier-url", "http://127.0.0.1:9/v1"),
+    ] {
+        let out = command(&e, &["--resume", &id, flag, value])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{flag} should conflict");
+        assert!(String::from_utf8_lossy(&out.stderr).contains(flag));
+        assert_eq!(std::fs::read(&path).unwrap(), saved);
+    }
+}

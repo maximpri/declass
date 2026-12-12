@@ -213,13 +213,22 @@ pub const REGISTRY: &[Setting] = &[
         "Environment variable holding the frontier API key."
     ),
     s!(
+        "frontier.api_key_slot",
+        Str,
+        r#""""#,
+        Owner,
+        Any,
+        false,
+        "Non-secret identifier of an endpoint-bound API key written by declass setup."
+    ),
+    s!(
         "frontier.api_key_saved",
         Bool,
         "false",
         Owner,
         Any,
         false,
-        "Read the frontier's API key from Declass's credentials (credentials/frontier/api_key next to the owner config, owner-only, unreadable to sandboxed commands) instead of frontier.api_key_env. `declass setup` saves a pasted key there."
+        "Read the frontier's API key from Declass's credentials (an endpoint-specific file under credentials/frontier/ next to the owner config, owner-only, unreadable to sandboxed commands) instead of frontier.api_key_env. `declass setup` saves a pasted key there."
     ),
     s!(
         "frontier.auth",
@@ -312,13 +321,22 @@ pub const REGISTRY: &[Setting] = &[
         "Environment variable holding the local server key, if any."
     ),
     s!(
+        "local.api_key_slot",
+        Str,
+        r#""""#,
+        Owner,
+        Any,
+        false,
+        "Non-secret identifier of an endpoint-bound API key written by declass setup."
+    ),
+    s!(
         "local.api_key_saved",
         Bool,
         "false",
         Owner,
         Any,
         false,
-        "Read the local server's API key from Declass's credentials (credentials/local/api_key next to the owner config, owner-only, unreadable to sandboxed commands) instead of local.api_key_env. `declass setup` saves a pasted key there."
+        "Read the local server's API key from Declass's credentials (an endpoint-specific file under credentials/local/ next to the owner config, owner-only, unreadable to sandboxed commands) instead of local.api_key_env. `declass setup` saves a pasted key there."
     ),
     s!(
         "local.allowlist",
@@ -1438,6 +1456,9 @@ pub struct Config {
     /// Every setting by key; a template's instances under their own keys.
     values: BTreeMap<String, (Value, Origin)>,
     pub owner_path: PathBuf,
+    // Raw owner values before migration or project/policy overrides, for
+    // optimistic concurrency checks when a setup screen is left open.
+    owner_entries: BTreeMap<String, Value>,
     pub project_path: Option<PathBuf>,
     /// Values read in a deprecated form and what they now mean (see
     /// [`migrate`]), and values the policy layer overrode, for the operator.
@@ -1833,7 +1854,8 @@ impl Config {
             }
             Some(v)
         };
-        for (key, v) in read_file(owner_path)? {
+        let owner_entries: BTreeMap<_, _> = read_file(owner_path)?.into_iter().collect();
+        for (key, v) in owner_entries.clone() {
             let Some(v) = migrated(owner_path, &key, v) else {
                 continue;
             };
@@ -1889,6 +1911,7 @@ impl Config {
         Ok(Self {
             values,
             owner_path: owner_path.to_path_buf(),
+            owner_entries,
             project_path: project_path.map(Path::to_path_buf),
             notes,
             policy: policy.map(Arc::new),
@@ -2099,7 +2122,73 @@ impl Config {
         entries.retain(|(k, _)| k != key);
         entries.push((key.to_owned(), value.clone()));
         write_entries(&self.owner_path, &entries)?;
+        self.owner_entries = entries.into_iter().collect();
         self.values.insert(key.to_owned(), (value, Origin::Owner));
+        Ok(())
+    }
+
+    /// Validate the entire owner transaction before staging any side effects.
+    /// Hold the owner lock from preparation through publication.
+    pub fn prepare_owner(
+        &self,
+        changes: &[(&str, Value)],
+        confirmed: bool,
+    ) -> Result<OwnerBatch, ConfigError> {
+        self.check_owner_snapshot()?;
+        let mut entries = self.owner_entries.clone();
+        let mut proposals = Vec::new();
+        for (key, value) in changes {
+            let p = self.propose(Target::Owner, key, value.clone())?;
+            if let (Some(w), false) = (&p.weakens, confirmed) {
+                return Err(ConfigError::NeedsConfirm {
+                    key: p.key,
+                    old: p.old.to_string(),
+                    new: p.new.to_string(),
+                    weakens: w.clone(),
+                });
+            }
+            entries.insert(p.key.clone(), p.new.clone());
+            proposals.push(Change {
+                key: p.key,
+                old: p.old,
+                new: p.new,
+                weakens: p.weakens,
+            });
+        }
+        let text = render_entries(
+            &self.owner_path,
+            entries.iter().map(|(k, v)| (k.as_str(), v)),
+        )?;
+        Ok(OwnerBatch {
+            changes: proposals,
+            text,
+        })
+    }
+
+    fn check_owner_snapshot(&self) -> Result<(), ConfigError> {
+        if read_file(&self.owner_path)?
+            .into_iter()
+            .collect::<BTreeMap<_, _>>()
+            != self.owner_entries
+        {
+            return Err(ConfigError::Invalid {
+                key: self.owner_path.display().to_string(),
+                message: "owner settings changed during setup. Reload them and try again".into(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Atomically publish the prepared settings, updating the live snapshot
+    /// only after the owner file was successfully replaced.
+    pub fn publish_owner(&mut self, batch: OwnerBatch) -> Result<(), ConfigError> {
+        self.check_owner_snapshot()?;
+        declass_fs::private::write_private(&self.owner_path, batch.text.as_bytes())?;
+        for change in batch.changes {
+            self.owner_entries
+                .insert(change.key.clone(), change.new.clone());
+            self.values.insert(change.key, (change.new, Origin::Owner));
+        }
         Ok(())
     }
 
@@ -2187,7 +2276,26 @@ fn bound_by(
     overridden
 }
 
-fn write_entries(path: &Path, entries: &[(String, Value)]) -> Result<(), ConfigError> {
+/// A validated owner update. The bytes used for the audit transaction's
+/// digest are exactly the ones published to disk.
+pub struct OwnerBatch {
+    text: String,
+    changes: Vec<Change>,
+}
+
+impl OwnerBatch {
+    pub fn changes(&self) -> &[Change] {
+        &self.changes
+    }
+    pub fn digest(&self) -> String {
+        declass_fs::sha256_hex(self.text.as_bytes())
+    }
+}
+
+fn render_entries<'a>(
+    path: &Path,
+    entries: impl IntoIterator<Item = (&'a str, &'a Value)>,
+) -> Result<String, ConfigError> {
     let mut root = toml::Table::new();
     for (key, v) in entries {
         let mut parts: Vec<&str> = key.split('.').collect();
@@ -2202,11 +2310,15 @@ fn write_entries(path: &Path, entries: &[(String, Value)]) -> Result<(), ConfigE
         }
         t.insert(last.to_owned(), v.clone());
     }
+    toml::to_string_pretty(&root)
+        .map_err(|e| ConfigError::Parse(path.display().to_string(), e.to_string()))
+}
+
+fn write_entries(path: &Path, entries: &[(String, Value)]) -> Result<(), ConfigError> {
+    let text = render_entries(path, entries.iter().map(|(k, v)| (k.as_str(), v)))?;
     if let Some(parent) = path.parent() {
         declass_fs::private::ensure_private_dir(parent)?;
     }
-    let text = toml::to_string_pretty(&root)
-        .map_err(|e| ConfigError::Parse(path.display().to_string(), e.to_string()))?;
     declass_fs::private::write_private(path, text.as_bytes())?;
     Ok(())
 }

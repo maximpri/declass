@@ -655,14 +655,17 @@ pub(crate) async fn explore(
             git_tools: git_tools.as_ref(),
             lsp: ctx.lsp,
         };
-        run_loop(
-            &mut inner,
-            explorer.model.as_ref(),
-            &asked,
-            caps,
+        declass_boundary::model::Clock::child(
             until,
-            interrupted,
-            &mut stats,
+            run_loop(
+                &mut inner,
+                explorer.model.as_ref(),
+                &asked,
+                caps,
+                until,
+                interrupted,
+                &mut stats,
+            ),
         )
         .await
     };
@@ -761,6 +764,9 @@ async fn run_loop(
         if interrupted.load(Ordering::SeqCst) {
             return End::Interrupted;
         }
+        if Instant::now() >= until {
+            return End::Partial("time");
+        }
         let spent = if stats.steps >= caps.steps {
             Some("steps")
         } else if stats.bytes_read >= caps.bytes {
@@ -802,8 +808,17 @@ async fn run_loop(
         let Some(sent) = sent else {
             return End::Interrupted;
         };
+        // Both the provider and the outer timeout observe the same deadline.
+        // Whichever wakes first must preserve the paths already explored.
+        use declass_boundary::model::ErrorKind;
         let response = match sent {
             Err(_) => return End::Partial("time"),
+            Ok(Err(GateError::Provider(e))) if e.kind == ErrorKind::Deadline => {
+                return End::Partial("time");
+            }
+            Ok(Err(GateError::Provider(e))) if e.kind == ErrorKind::Cancelled => {
+                return End::Interrupted;
+            }
             Ok(Err(e)) => {
                 let reason = match e {
                     GateError::Provider(e) => format!("local model: {:?}", e.kind),
@@ -846,6 +861,12 @@ calls ran. Use fewer calls per step, or call report."
         }
         let mut report = None;
         for call in &response.tool_calls {
+            if interrupted.load(Ordering::SeqCst) {
+                return End::Interrupted;
+            }
+            if Instant::now() >= until {
+                return End::Partial("time");
+            }
             let content = if report.is_some() {
                 "not run: you already reported".to_owned()
             } else if call.name == REPORT {

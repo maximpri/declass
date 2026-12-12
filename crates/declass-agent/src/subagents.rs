@@ -52,7 +52,7 @@ use crate::session::Steering;
 use crate::tools::{self, Access, Ctx, Outcome};
 use crate::transcript::{Entry, Transcript};
 use declass_boundary::audit::{AuditEvent, AuditHandle};
-use declass_boundary::model::{Item, ToolCall, ToolSpec, Usage};
+use declass_boundary::model::{Clock, Item, ToolCall, ToolSpec, Usage};
 use declass_boundary::view::{Presenter, Source};
 use declass_fs::FsError;
 use declass_git::Git;
@@ -561,10 +561,7 @@ pub(crate) async fn delegate(
     let mut out = HashMap::new();
     let requests = batch(calls);
     let now = Instant::now();
-    let left = parent
-        .limits
-        .frontier_requests
-        .saturating_sub(stats.frontier_requests());
+    let left = parent.limits.remaining(stats);
     let starting = requests.iter().filter(|(_, r)| r.is_ok()).count().max(1) as u64;
     let share = left / starting;
     let mut planned = Vec::new();
@@ -632,7 +629,7 @@ fn absorb(stats: &mut RunStats, child: &RunStats) {
     add(&mut stats.usage, &child.usage);
     add(&mut stats.failed_attempt_usage, &child.failed_attempt_usage);
     stats.ledger.absorb(&child.ledger);
-    stats.subagents.requests += child.turns;
+    stats.subagents.requests += child.frontier_requests();
     stats.subagents.tool_calls += child.tool_calls;
     add(&mut stats.subagents.usage, &child.usage);
 }
@@ -648,7 +645,7 @@ type ChildRun<'a> = Pin<Box<dyn Future<Output = Ran> + Send + 'a>>;
 /// sub-agent's loop is the parent's loop one level down, a cycle the compiler
 /// cannot see `Send` through.
 fn run_child<'a>(parent: &'a Parent<'a>, p: Planned<'a>) -> ChildRun<'a> {
-    Box::pin(child_run(parent, p))
+    Box::pin(Clock::child(p.deadline, child_run(parent, p)))
 }
 
 async fn child_run(parent: &Parent<'_>, p: Planned<'_>) -> Ran {
@@ -721,6 +718,7 @@ async fn child_run(parent: &Parent<'_>, p: Planned<'_>) -> Ran {
         classes: HashMap::new(),
         interactive: false,
         planning: false,
+        executed: false,
         steering: None,
         exchange: 0,
         child: Some(Arc::new(child)),
@@ -784,7 +782,7 @@ async fn child_run(parent: &Parent<'_>, p: Planned<'_>) -> Ran {
         child: p.id.clone(),
         call_id: p.call.id.clone(),
         terminal: terminal.clone(),
-        requests: stats.turns,
+        requests: stats.frontier_requests(),
         seconds: stats.wall_seconds,
         written: written.iter().map(|w| w.path.clone()).collect(),
         journal_end,
@@ -793,7 +791,7 @@ async fn child_run(parent: &Parent<'_>, p: Planned<'_>) -> Ran {
         child: p.id.clone(),
         mode: mode.as_str().into(),
         outcome: terminal.state().into(),
-        requests: stats.turns,
+        requests: stats.frontier_requests(),
         files_written: written.len(),
     });
     let outcome = result(parent.presenter, &p.id, mode, &terminal, &stats, &changes);
@@ -814,7 +812,11 @@ fn result(
     stats: &RunStats,
     changes: &[String],
 ) -> Outcome {
-    let spent = format!("{} request(s), {:.0} s", stats.turns, stats.wall_seconds);
+    let spent = format!(
+        "{} request(s), {:.0} s",
+        stats.frontier_requests(),
+        stats.wall_seconds
+    );
     let files = if changes.is_empty() {
         match mode {
             Mode::Write => "\nFiles it wrote: none.".to_owned(),
@@ -915,7 +917,7 @@ struct Recorded {
     /// `journal_end` of its end entry, once it ended.
     ended: Option<u64>,
     reverted: bool,
-    requests: u64,
+    requests: crate::transcript::RequestCounter,
 }
 
 fn recorded(entries: &[Entry]) -> Vec<Recorded> {
@@ -935,13 +937,11 @@ fn recorded(entries: &[Entry]) -> Vec<Recorded> {
                 journal_next: *journal_next,
                 ended: None,
                 reverted: false,
-                requests: 0,
+                requests: Default::default(),
             }),
             Entry::Subagent { child, entry } => {
-                if let Some(r) = out.iter_mut().rev().find(|r| r.id == *child)
-                    && let Entry::Usage { .. } = entry.as_ref()
-                {
-                    r.requests += 1;
+                if let Some(r) = out.iter_mut().rev().find(|r| r.id == *child) {
+                    r.requests.observe(entry);
                 }
             }
             Entry::SubagentEnd {
@@ -994,6 +994,7 @@ pub(crate) fn replay(entries: &[Entry], cfg: &RunConfig, stats: &mut RunStats) {
             classes: HashMap::new(),
             interactive: false,
             planning: false,
+            executed: false,
             steering: None,
             exchange: 0,
             child: None,
@@ -1070,7 +1071,7 @@ pub(crate) fn recover(
                     terminal: Terminal::Failed {
                         reason: LOST.into(),
                     },
-                    requests: r.requests,
+                    requests: r.requests.total(),
                     seconds: 0.0,
                     written: written.iter().map(|w| w.path.clone()).collect(),
                     journal_end: end,
@@ -1079,7 +1080,7 @@ pub(crate) fn recover(
                     child: r.id.clone(),
                     mode: r.mode.as_str().into(),
                     outcome: "failed".into(),
-                    requests: r.requests,
+                    requests: r.requests.total(),
                     files_written: written.len(),
                 });
                 end
@@ -1101,28 +1102,7 @@ pub(crate) fn recover(
 /// before the first of them, except files a later record wrote again.
 fn revert(cfg: &RunConfig, from: u64, to: u64) -> Result<Vec<PathBuf>, FsError> {
     let (run_dir, ws) = (&cfg.run_dir, &cfg.workspace);
-    WriteJournal::recover(run_dir, ws)?;
-    let later: HashSet<PathBuf> = journal::written_since(run_dir, to)
-        .into_iter()
-        .map(|w| w.path)
-        .collect();
-    let mut paths = Vec::new();
-    for w in journal::written_between(run_dir, from, Some(to)) {
-        if later.contains(&w.path) {
-            continue;
-        }
-        let before = match &w.before {
-            Some(p) => Some(std::fs::read(p).map_err(|e| FsError::io("read", p, e))?),
-            None => None,
-        };
-        let now = declass_fs::read_optional(ws, &w.path, 64 * 1024 * 1024)?;
-        if now == before {
-            continue;
-        }
-        declass_fs::restore(ws, &w.path, before.as_deref())?;
-        paths.push(w.path.clone());
-    }
-    Ok(paths)
+    WriteJournal::rollback(run_dir, ws, journal::Rollback::Child { from, to })
 }
 
 #[cfg(test)]

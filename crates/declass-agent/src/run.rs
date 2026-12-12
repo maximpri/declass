@@ -10,7 +10,9 @@ use crate::prompt::system_prompt;
 use crate::tools::{self, Ctx, Outcome};
 use crate::transcript::{Entry, Transcript};
 use declass_boundary::audit::{AuditEvent, AuditHandle};
-use declass_boundary::model::{ErrorKind, Item, Request, StopReason, ToolCall, ToolSpec, Usage};
+use declass_boundary::model::{
+    Clock, ErrorKind, Item, Request, StopReason, ToolCall, ToolSpec, Usage,
+};
 use declass_boundary::view::{Presenter, ViewClass};
 use declass_boundary::{GateError, GatedFrontier};
 use declass_fs::FsError;
@@ -262,6 +264,9 @@ impl RunConfig {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RunStats {
     pub turns: u64,
+    /// Charged requests without a corresponding usage record.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub unanswered_requests: u64,
     /// Billed usage of the frontier responses.
     pub usage: Usage,
     /// Estimated usage of frontier attempts that failed after output started
@@ -287,7 +292,7 @@ impl RunStats {
     /// Every request sent to the frontier: the agent's own, its sub-agents'
     /// and the security second opinions'. The request limits count these.
     pub fn frontier_requests(&self) -> u64 {
-        self.turns + self.subagents.requests + self.ledger.review.calls
+        self.turns + self.unanswered_requests + self.subagents.requests + self.ledger.review.calls
     }
 }
 
@@ -357,46 +362,51 @@ pub async fn run(
     let started = Instant::now();
     let own = started + cfg.wall_clock;
     let deadline = frontier.deadline().map_or(own, |d| d.min(own));
-    let host = Arc::new(HostPolicy::until(
-        deadline.into_std(),
-        Some(interrupted.clone()),
-    ));
-    frontier.audit().set_wait(Some(host.clone()));
-    let mut stats = RunStats::default();
-    let driven = AssertUnwindSafe(drive(
-        cfg,
-        frontier,
-        presenter,
-        git,
-        resume,
-        interrupted,
-        &mut stats,
-        deadline,
-        &host,
-    ))
-    .catch_unwind()
-    .await;
-    let terminal = match driven {
-        Ok(Ok(t)) => t,
-        Ok(Err(reason)) => Terminal::Failed { reason },
-        Err(panic) => Terminal::internal_error(panic.as_ref()),
-    };
-    stats.wall_seconds = started.elapsed().as_secs_f64();
-    frontier
-        .audit()
-        .set_wait(Some(Arc::new(HostPolicy::finishing())));
-    if let Ok(t) = Transcript::open_waiting(&cfg.run_dir, Some(Arc::new(HostPolicy::finishing()))) {
-        let _ = t.append(&Entry::End {
-            terminal: terminal.clone(),
-        });
-    }
-    if let Some(lsp) = &cfg.lsp {
-        lsp.shutdown().await;
-    }
-    // The owner's account of what the frontier could have learned
-    // (`sensitivity.local_narrative`): written in the run, never sent.
-    let _ = presenter.disclosure_narrative();
-    (terminal.for_operator(presenter), stats)
+    Clock::scope(deadline, interrupted.clone(), async {
+        let host = Arc::new(HostPolicy::until(
+            deadline.into_std(),
+            Some(interrupted.clone()),
+        ));
+        frontier.audit().set_wait(Some(host.clone()));
+        let mut stats = RunStats::default();
+        let driven = AssertUnwindSafe(Box::pin(drive(
+            cfg,
+            frontier,
+            presenter,
+            git,
+            resume,
+            interrupted,
+            &mut stats,
+            deadline,
+            &host,
+        )))
+        .catch_unwind()
+        .await;
+        let terminal = match driven {
+            Ok(Ok(t)) => t,
+            Ok(Err(reason)) => Terminal::Failed { reason },
+            Err(panic) => Terminal::internal_error(panic.as_ref()),
+        };
+        stats.wall_seconds = started.elapsed().as_secs_f64();
+        frontier
+            .audit()
+            .set_wait(Some(Arc::new(HostPolicy::finishing())));
+        if let Ok(t) =
+            Transcript::open_waiting(&cfg.run_dir, Some(Arc::new(HostPolicy::finishing())))
+        {
+            let _ = t.append(&Entry::End {
+                terminal: terminal.clone(),
+            });
+        }
+        if let Some(lsp) = &cfg.lsp {
+            lsp.shutdown().await;
+        }
+        // The owner's account of what the frontier could have learned
+        // (`sensitivity.local_narrative`): written in the run, never sent.
+        let _ = presenter.disclosure_narrative();
+        (terminal.for_operator(presenter), stats)
+    })
+    .await
 }
 
 /// Whether a run can be resumed: it has a transcript and did not complete.
@@ -608,6 +618,8 @@ pub(crate) struct Conversation {
     pub(crate) interactive: bool,
     /// The operator selected read-only planning for this session.
     pub(crate) planning: bool,
+    /// At least one execution-capable turn, independent of planning requests.
+    pub(crate) executed: bool,
     /// (Session) The operator's messages and stop request during a turn.
     pub(crate) steering: Option<Arc<crate::session::Steering>>,
     /// (Session) The current operator turn.
@@ -674,6 +686,7 @@ pub(crate) fn replay_conversation(
     let mut calls: HashMap<String, ToolCall> = HashMap::new();
     // The item after a turn start or steering is the operator's message.
     let mut operator_next = false;
+    let mut planning = false;
     for e in entries {
         match e {
             Entry::Item { item } => {
@@ -695,6 +708,21 @@ pub(crate) fn replay_conversation(
                         conv.context.operator = Some(conv.items.len());
                         operator_next = false;
                     }
+                    // Older transcripts kept partial tool calls followed by
+                    // the host's length nudge. Repair the in-memory history
+                    // only, preserving every stored index and audit record.
+                    Item::User { text } if text.starts_with(LENGTH_NUDGE_PREFIX) => {
+                        if let Some(item) = conv.items.last_mut()
+                            && let Item::Assistant {
+                                text, tool_calls, ..
+                            } = item
+                        {
+                            for call in tool_calls {
+                                calls.remove(&call.id);
+                            }
+                            *item = Item::truncated(text);
+                        }
+                    }
                     Item::User { .. } | Item::Images { .. } => {}
                 }
                 conv.items.push(item);
@@ -713,12 +741,18 @@ pub(crate) fn replay_conversation(
             }
             Entry::CompactionFailed { retry_at, .. } => conv.context.retry_at = Some(retry_at),
             Entry::Steered { .. } => operator_next = true,
+            Entry::RequestReserved => stats.unanswered_requests += 1,
             Entry::ReviewUsage { usage } => {
+                stats.unanswered_requests = stats.unanswered_requests.saturating_sub(usage.calls);
                 add(&mut stats.usage, &usage.usage);
                 add(&mut stats.failed_attempt_usage, &usage.failed_usage);
                 stats.ledger.review.merge(&usage);
             }
+            Entry::PlanMode { enabled } => planning = enabled,
             Entry::Usage { usage, .. } => {
+                conv.executed |= !planning;
+                // Older transcripts recorded usage without reservations.
+                stats.unanswered_requests = stats.unanswered_requests.saturating_sub(1);
                 stats
                     .ledger
                     .on_request(&conv.items, &conv.system, &conv.classes);
@@ -773,6 +807,7 @@ async fn drive(
         classes: HashMap::new(),
         interactive: false,
         planning: false,
+        executed: false,
         steering: None,
         exchange: 0,
         child: None,
@@ -780,15 +815,6 @@ async fn drive(
         scoped_instructions: Default::default(),
     };
     if resume {
-        let restored = stored!(
-            host,
-            declass_fs::host::persist(Some(wait.as_ref()), || {
-                WriteJournal::recover(&cfg.run_dir, &cfg.workspace)
-            })
-        );
-        if !restored.is_empty() {
-            eprintln!("rolled back {} interrupted write(s)", restored.len());
-        }
         let entries = Transcript::read(&cfg.run_dir).map_err(|e| e.to_string())?;
         replay(entries, cfg, &mut conv, stats);
         if conv.items.is_empty() {
@@ -801,6 +827,17 @@ async fn drive(
                 host,
                 crate::subagents::recover(cfg, frontier.audit(), &conv.items)
             );
+        }
+        // Handle pending writes from an interrupted child in the same
+        // preflight as the rest of that child's files, before general recovery.
+        let restored = stored!(
+            host,
+            declass_fs::host::persist(Some(wait.as_ref()), || {
+                WriteJournal::recover(&cfg.run_dir, &cfg.workspace)
+            })
+        );
+        if !restored.is_empty() {
+            eprintln!("rolled back {} interrupted write(s)", restored.len());
         }
     } else {
         stored!(
@@ -925,6 +962,23 @@ pub(crate) struct Limits {
     pub(crate) frontier_requests: u64,
 }
 
+impl Limits {
+    pub(crate) fn remaining(&self, stats: &RunStats) -> u64 {
+        self.frontier_requests
+            .saturating_sub(stats.frontier_requests())
+    }
+
+    fn stop(&self, interrupted: &AtomicBool) -> Option<Terminal> {
+        if interrupted.load(Ordering::SeqCst) {
+            Some(Terminal::interrupted())
+        } else if Instant::now() >= self.deadline {
+            Some(Terminal::out_of_time())
+        } else {
+            None
+        }
+    }
+}
+
 /// The frontier loop: requests, tool calls and their results until a
 /// terminal state, or (in a session) until the frontier replies to the
 /// operator.
@@ -957,11 +1011,14 @@ pub(crate) async fn work(
     if conv.planning {
         journal.confine(crate::journal::WriteScope::default());
     }
-    let review = if cfg.review.enabled && conv.child.is_none() && !conv.planning {
-        let baseline = crate::review::Baseline::open(
+    let executing = conv.child.is_none() && !conv.planning;
+    // Planning-only history has no execution baseline. Once execution has
+    // started, never substitute the current tree for a missing baseline.
+    let baseline = if executing && (cfg.review.enabled || cfg.review.local_diff) {
+        let saved = crate::review::Baseline::open(
             &cfg.workspace,
             &cfg.run_dir,
-            stats.turns > 0,
+            conv.executed,
             Some(host.as_ref()),
         );
         if interrupted.load(Ordering::SeqCst) {
@@ -970,10 +1027,18 @@ pub(crate) async fn work(
         if Instant::now() >= deadline {
             return Ok(Terminal::out_of_time().into());
         }
-        Some(baseline?)
+        // Older sessions may have only the write journal. Advisory local
+        // review can still use that, with a partial coverage notice.
+        if cfg.review.enabled {
+            Some(saved?)
+        } else {
+            saved.ok()
+        }
     } else {
         None
     };
+    conv.executed |= executing;
+    let review = baseline.as_ref().filter(|_| cfg.review.enabled);
     // Read-mode `delegate` calls run together; the results of those after
     // the first wait here, by call id, until their turn to be recorded.
     let mut delegated: HashMap<String, Outcome> = HashMap::new();
@@ -1031,7 +1096,7 @@ pub(crate) async fn work(
         if Instant::now() >= deadline {
             return Ok(Terminal::out_of_time().into());
         }
-        if stats.frontier_requests() >= limits.frontier_requests {
+        if limits.remaining(stats) == 0 {
             return Ok(Terminal::BudgetStopped {
                 which: "frontier_requests".into(),
             }
@@ -1108,6 +1173,11 @@ pub(crate) async fn work(
             extra: reasoning_extra(cfg.reasoning_effort.as_deref()),
             ..Request::default()
         };
+        if let Some(stop) = limits.stop(interrupted) {
+            return Ok(stop.into());
+        }
+        stored!(host, transcript.append(&Entry::RequestReserved));
+        stats.unanswered_requests += 1;
         // Infrastructure failures are retried inside `create` until the
         // deadline; an interrupt stops the wait at once.
         let sent = tokio::select! {
@@ -1129,10 +1199,11 @@ pub(crate) async fn work(
             Ok(Ok(r)) => r,
         };
         stats.turns += 1;
+        stats.unanswered_requests -= 1;
         add(&mut stats.usage, &response.usage);
         stats.ledger.on_request(&request.items, system, classes);
         let turn = stats.turns;
-        noted!(
+        stored!(
             host,
             transcript.append(&Entry::Usage {
                 turn,
@@ -1228,6 +1299,9 @@ pub(crate) async fn work(
         let mut scoped_given = false;
         delegated.clear();
         for (i, call) in response.tool_calls.iter().enumerate() {
+            if let Some(stop) = limits.stop(interrupted) {
+                return Ok(stop.into());
+            }
             stats.tool_calls += 1;
             // The image a `read_file` call returns for the frontier itself.
             let mut attached = Vec::new();
@@ -1363,6 +1437,9 @@ pub(crate) async fn work(
                 ),
             } {
                 format!("error: {e}")
+            } else if let Some(stop) = limits.stop(interrupted) {
+                // An approval request may have used up the available time.
+                return Ok(stop.into());
             } else if crate::plan_tools::may_mutate(&call.name)
                 && let Err(error) = crate::plan_tools::invalidate(
                     &cfg.run_dir,
@@ -1407,15 +1484,15 @@ pub(crate) async fn work(
                         Err(error) => Outcome::Error(error),
                     }
                 } else if let Some(hub) = cfg.mcp.as_deref().filter(|h| h.owns(&call.name)) {
-                    match hub
-                        .call(
-                            &call.name,
-                            &call.arguments,
-                            presenter,
-                            Some(frontier.audit()),
-                            Some(interrupted),
-                        )
-                        .await
+                    match Clock::bounded(hub.call(
+                        &call.name,
+                        &call.arguments,
+                        presenter,
+                        Some(frontier.audit()),
+                        Some(interrupted),
+                    ))
+                    .await
+                    .unwrap_or_else(|| Err("MCP call stopped".into()))
                     {
                         Ok(text) => Outcome::Result(text),
                         Err(e) => Outcome::Error(e),
@@ -1501,16 +1578,28 @@ pub(crate) async fn work(
                 } else {
                     tools::dispatch(&mut ctx, &call.name, &call.arguments).await
                 };
-                let outcome = match (outcome, review.as_ref()) {
+                let outcome = match (outcome, review) {
                     (Outcome::Finished { summary }, Some(base)) => {
-                        let reviewed = crate::review::finish(
-                            base,
-                            &cfg.run_dir,
-                            cfg.review.clone(),
-                            presenter,
-                            frontier.audit(),
-                            || interrupted.load(Ordering::SeqCst) || Instant::now() >= deadline,
-                            Some(host.as_ref()),
+                        let mut settings = cfg.review.clone();
+                        settings.max_second_candidates = settings
+                            .max_second_candidates
+                            .min(limits.remaining(stats) as usize);
+                        let review_transcript = transcript.clone();
+                        let reviewed = declass_boundary::review::with_reservations(
+                            move || {
+                                review_transcript
+                                    .append(&Entry::RequestReserved)
+                                    .map_err(|e| e.to_string())
+                            },
+                            crate::review::finish(
+                                base,
+                                &cfg.run_dir,
+                                settings,
+                                presenter,
+                                frontier.audit(),
+                                || interrupted.load(Ordering::SeqCst) || Instant::now() >= deadline,
+                                Some(host.as_ref()),
+                            ),
                         )
                         .await;
                         let usage = presenter.take_review_usage();
@@ -1518,7 +1607,7 @@ pub(crate) async fn work(
                         add(&mut stats.failed_attempt_usage, &usage.failed_usage);
                         stats.ledger.review.merge(&usage);
                         if usage.calls > 0 {
-                            noted!(host, transcript.append(&Entry::ReviewUsage { usage }));
+                            stored!(host, transcript.append(&Entry::ReviewUsage { usage }));
                         }
                         if let Err(reason) = &reviewed {
                             frontier.audit().record(AuditEvent::SecurityReviewAborted {
@@ -1543,10 +1632,11 @@ pub(crate) async fn work(
                 };
                 // The local review of the run's changes, rule review or not.
                 let outcome = match outcome {
-                    Outcome::Finished { summary } if cfg.review.local_diff => {
+                    Outcome::Finished { summary } if executing && cfg.review.local_diff => {
                         let stopped =
                             || interrupted.load(Ordering::SeqCst) || Instant::now() >= deadline;
                         match crate::review::local_diff(
+                            baseline.as_ref(),
                             &cfg.workspace,
                             &cfg.run_dir,
                             presenter,
@@ -1563,9 +1653,7 @@ pub(crate) async fn work(
                 };
                 // An interrupt stops a running command at once (its process
                 // tree is killed); the call is recorded, its result is not.
-                if interrupted.load(Ordering::SeqCst)
-                    && !matches!(outcome, Outcome::Finished { .. })
-                {
+                if interrupted.load(Ordering::SeqCst) {
                     noted!(
                         host,
                         transcript.append(&Entry::Interrupted {
@@ -1574,6 +1662,9 @@ pub(crate) async fn work(
                         })
                     );
                     return Ok(Terminal::interrupted().into());
+                }
+                if Instant::now() >= deadline {
+                    return Ok(Terminal::out_of_time().into());
                 }
                 match outcome {
                     Outcome::Result(text) => text,
@@ -1662,12 +1753,14 @@ pub(crate) async fn work(
     }
 }
 
+const LENGTH_NUDGE_PREFIX: &str = "Your last response was cut off at the output limit";
+
 /// What the frontier is told after a response hit the output limit. Seen on a
 /// one-page game: the whole page in one `write_file` was cut off, and "smaller
 /// steps" alone did not say how to write one file in several.
 fn length_nudge(limit: u32) -> String {
     format!(
-        "Your last response was cut off at the output limit ({limit} tokens), so none of its tool \
+        "{LENGTH_NUDGE_PREFIX} ({limit} tokens), so none of its tool \
 calls ran and nothing was written. Continue with smaller steps. A large file, even one the brief \
 asks for as a single file, is written in parts: create it with `write_file` holding the first part, \
 then add each further part with `edit_file` in a later response, each response well under the limit."
@@ -1723,6 +1816,54 @@ mod tests {
         );
     }
 
+    fn empty_conversation() -> Conversation {
+        Conversation {
+            system: "system".into(),
+            specs: vec![],
+            git_tools: None,
+            items: vec![],
+            classes: HashMap::new(),
+            interactive: false,
+            planning: false,
+            executed: false,
+            steering: None,
+            exchange: 0,
+            child: None,
+            context: Default::default(),
+            scoped_instructions: Default::default(),
+        }
+    }
+
+    #[test]
+    fn resume_disarms_truncated_calls_in_older_transcripts() {
+        let mut conv = empty_conversation();
+        let entries = vec![
+            Entry::Item {
+                item: Item::Assistant {
+                    text: "partial".into(),
+                    reasoning: Some("unfinished".into()),
+                    tool_calls: vec![ToolCall {
+                        id: "orphan".into(),
+                        name: "write_file".into(),
+                        arguments: Default::default(),
+                        raw_arguments: "{".into(),
+                    }],
+                    replay: None,
+                },
+            },
+            Entry::Item {
+                item: Item::User {
+                    text: length_nudge(100),
+                },
+            },
+        ];
+        replay_conversation(entries, &mut conv, &mut RunStats::default());
+        assert_eq!(conv.items.len(), 2);
+        assert!(
+            matches!(&conv.items[0], Item::Assistant { text, reasoning: None, tool_calls, replay: None } if text == "partial" && tool_calls.is_empty())
+        );
+    }
+
     #[test]
     fn resume_counts_review_calls_without_adding_them_to_working_context() {
         let review = declass_boundary::review::UsageStats {
@@ -1749,20 +1890,7 @@ mod tests {
             },
         ];
         let entries = serde_json::from_slice(&serde_json::to_vec(&entries).unwrap()).unwrap();
-        let mut conv = Conversation {
-            system: "system".into(),
-            specs: vec![],
-            git_tools: None,
-            items: vec![],
-            classes: HashMap::new(),
-            interactive: false,
-            planning: false,
-            steering: None,
-            exchange: 0,
-            child: None,
-            context: Default::default(),
-            scoped_instructions: Default::default(),
-        };
+        let mut conv = empty_conversation();
         let mut stats = RunStats::default();
         replay_conversation(entries, &mut conv, &mut stats);
         assert_eq!(

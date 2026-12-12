@@ -2,8 +2,7 @@
 //! `declass doctor`, `declass config preset` and the no-config bootstrap through the
 //! binary, against a scripted loopback server. No test calls a real model: the
 //! scripted servers answer model listings and, for the online cache check, a
-//! canned stream; the runs that start stop at a refused endpoint before any
-//! request, and a run without a usable frontier is refused before it starts.
+//! canned stream. Runs without a usable frontier fail before starting.
 
 use declass_boundary::audit::{AuditEvent, AuditLog, Verification, run_anchors, verify};
 use declass_provider::mock_http::MockServer;
@@ -669,14 +668,32 @@ fn a_setup_that_finds_nothing_says_so_and_fails() {
 fn bootstrap_uses_a_single_server_for_this_run_only() {
     let e = env();
     let one = MockServer::start(&[("GET /v1/models", 200, r#"{"data":[{"id":"solo"}]}"#)]);
-    // The frontier's address has a query string, which no model endpoint may
-    // have: the run stops when it builds the frontier, after bootstrap and
-    // before any request.
+    // A rejected address, which could contain a secret, must never reach
+    // the run manifest, nor should a failed preflight probe the local model.
     owner_config(
         &e,
-        "[frontier]\nbase_url = \"http://127.0.0.1:9/v1?refused\"\nmodel = \"m\"\n",
+        "[frontier]\nbase_url='http://127.0.0.1:9/v1?refused'\nmodel='m'\n",
     );
     let port = one.port.to_string();
+    let o = declass_with(&e, &["run", "task"], &[("DECLASS_LOCAL_PORTS", &port)]);
+    assert!(!o.status.success());
+    assert!(
+        text(&o)
+            .contains("model endpoint must be HTTP(S), without URL credentials, query or fragment")
+    );
+    assert!(one.seen().is_empty());
+    assert!(!e.ws.join(".declass/runs").exists());
+
+    // With a valid frontier bootstrap succeeds. Stop on its first model
+    // request so the test needs no scripted conversation.
+    let frontier = MockServer::start(&[("POST /v1/chat/completions", 401, "{}")]);
+    owner_config(
+        &e,
+        &format!(
+            "[frontier]\nbase_url='{}'\nmodel='m'\n",
+            frontier.base_url()
+        ),
+    );
     let o = declass_with(&e, &["run", "task"], &[("DECLASS_LOCAL_PORTS", &port)]);
     let out = text(&o);
     assert!(
@@ -686,12 +703,7 @@ fn bootstrap_uses_a_single_server_for_this_run_only() {
         )),
         "{out}"
     );
-    // Stopped for that reason, and only there.
     assert!(!o.status.success(), "{out}");
-    assert!(
-        out.contains("model endpoint must be HTTP(S), without URL credentials, query or fragment"),
-        "{out}"
-    );
     let owner = std::fs::read_to_string(e.home.join("config.toml")).unwrap();
     assert!(!owner.contains("solo"), "bootstrap wrote config");
     let run = std::fs::read_dir(e.ws.join(".declass/runs"))
@@ -704,10 +716,10 @@ fn bootstrap_uses_a_single_server_for_this_run_only() {
         serde_json::from_slice(&std::fs::read(run.join("run.json")).unwrap()).unwrap();
     assert_eq!(manifest["local"]["base_url"], one.base_url());
     assert_eq!(manifest["local"]["model"], "solo");
-    assert!(
-        one.seen().iter().all(|r| r.method == "GET"),
-        "{:?}",
-        one.seen()
+    assert_eq!(manifest["providers"]["local"]["endpoint"], one.base_url());
+    assert_eq!(
+        manifest["providers"]["frontier"]["endpoint"],
+        frontier.base_url()
     );
 }
 
@@ -1110,4 +1122,89 @@ fn doctor_warns_about_a_sensitive_stdio_server_with_network() {
             .any(|d| d.contains("`local`") || d.contains("`open`")),
         "{warnings:?}"
     );
+}
+
+#[test]
+fn provider_changes_drop_legacy_saved_keys_and_refuse_cross_provider_environment_credentials() {
+    let e = env();
+    let a = MockServer::start(&[]);
+    let b = MockServer::start(&[("POST /v1/chat/completions", 401, "{}")]);
+    owner_config(
+        &e,
+        &format!(
+            "[frontier]\nbase_url='{}'\nmodel='m'\napi_key_env='TEST_FRONTIER'\n",
+            a.base_url()
+        ),
+    );
+    let out = declass_with(
+        &e,
+        &[
+            "run",
+            "--mode",
+            "passthrough",
+            "--no-privacy",
+            "--frontier-url",
+            &b.base_url(),
+            "hello",
+        ],
+        &[("TEST_FRONTIER", "test-only-secret")],
+    );
+    assert!(!out.status.success());
+    assert!(text(&out).contains("different endpoint"), "{}", text(&out));
+    assert!(b.seen().is_empty(), "wrong provider contacted");
+    assert!(!text(&out).contains("test-only-secret"));
+    owner_config(
+        &e,
+        "[frontier]\napi_key_saved=true\n[local]\napi_key_saved=true\n",
+    );
+    for (role, preset) in [("frontier", "openai"), ("local", "ollama")] {
+        let out = declass(&e, &["config", "preset", preset, "--confirm"]);
+        assert!(out.status.success(), "{}", text(&out));
+        let get = declass(&e, &["config", "get", &format!("{role}.api_key_saved")]);
+        assert_eq!(String::from_utf8_lossy(&get.stdout).trim(), "false");
+    }
+}
+
+#[test]
+fn legacy_unbound_keys_are_preserved_and_require_explicit_reconfiguration() {
+    let e = env();
+    let server = MockServer::start(&[]);
+    let dir = e.home.join("credentials/frontier");
+    std::fs::create_dir_all(&dir).unwrap();
+    let old = dir.join("api_key");
+    declass_fs::private::write_private(&old, b"legacy-test-secret").unwrap();
+    owner_config(
+        &e,
+        &format!(
+            "[frontier]\nbase_url='{}'\nmodel='m'\napi_key_saved=true\n[local]\nenabled=false\n",
+            server.base_url()
+        ),
+    );
+    let (_, report) = doctor(&e, &["--online"], &[]);
+    assert_eq!(status(&report, "frontier key"), "fail");
+    assert!(report.to_string().contains("declass setup"));
+    assert!(!report.to_string().contains("legacy-test-secret"));
+    let out = declass(
+        &e,
+        &["run", "--mode", "passthrough", "--no-privacy", "hello"],
+    );
+    assert!(!out.status.success());
+    assert!(text(&out).contains("declass setup"), "{}", text(&out));
+    assert!(server.seen().is_empty());
+    assert_eq!(std::fs::read_to_string(&old).unwrap(), "legacy-test-secret");
+
+    // A valid slot name is no proof the key exists. In particular, never
+    // fall back to the unbound file that still exists next to the slots.
+    owner_config(
+        &e,
+        &format!(
+            "[frontier]\nbase_url='{}'\nmodel='m'\napi_key_saved=true\napi_key_slot='0123456789abcdef0123456789abcdef'\n[local]\nenabled=false\n",
+            server.base_url()
+        ),
+    );
+    let (_, report) = doctor(&e, &["--online"], &[]);
+    assert_eq!(status(&report, "frontier key"), "fail");
+    assert!(report.to_string().contains("cannot be read"));
+    assert!(!report.to_string().contains("legacy-test-secret"));
+    assert!(server.seen().is_empty());
 }

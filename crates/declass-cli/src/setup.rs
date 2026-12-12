@@ -5,7 +5,7 @@
 
 use crate::config_audit_path;
 use anyhow::Result;
-use declass_boundary::audit::record_config_change;
+use declass_boundary::audit::settings;
 use declass_config::{Config, Origin, Target};
 use declass_provider::backends::{self, FRONTIER_PRESETS, PRESETS, Pick, Server};
 use std::io::{self, IsTerminal, Write};
@@ -35,10 +35,13 @@ pub fn apply_owner(cfg: &mut Config, changes: &[(&str, Value)], confirm: bool) -
         );
         return Ok(2);
     }
-    for (key, new) in changes {
-        let change = cfg.apply(Target::Owner, key, new.clone(), confirm)?;
-        record_config_change(&config_audit_path(), &change, Target::Owner, confirm)?;
-        println!("{key} = {}", cfg.value(key)?);
+    let outcome = settings::commit(cfg, &config_audit_path(), changes, confirm, || Ok(()))
+        .map_err(anyhow::Error::msg)?;
+    if let Some(warning) = outcome.warning {
+        eprintln!("warning: {warning}");
+    }
+    for change in outcome.changes {
+        println!("{} = {}", change.key, change.new);
     }
     Ok(0)
 }
@@ -505,15 +508,17 @@ pub async fn auto(cfg: &mut Config, options: AutoOptions) -> Result<i32> {
             },
         )
         .map_err(|e| anyhow::anyhow!(e.message))?;
-        let same = cfg.str("local.base_url")? == url;
+        let same = crate::credentials::same_endpoint(&cfg.str("local.base_url")?, url);
         let key_env = if same {
             cfg.str("local.api_key_env")?
         } else {
             String::new()
         };
-        let key = (!key_env.is_empty())
-            .then(|| std::env::var(&key_env).ok())
-            .flatten();
+        let key = if same {
+            crate::credentials::listing_key(cfg, "local")?
+        } else {
+            None
+        };
         let listing = backends::list_models(&endpoint, key.as_deref(), Duration::from_secs(5))
             .await
             .map_err(anyhow::Error::msg)?;
@@ -533,8 +538,10 @@ pub async fn auto(cfg: &mut Config, options: AutoOptions) -> Result<i32> {
         changes.extend([
             ("local.base_url", Value::String(url.into())),
             ("local.model", Value::String(model)),
-            ("local.api_key_env", Value::String(key_env)),
         ]);
+        if !same || !cfg.bool("local.api_key_saved")? {
+            changes.push(("local.api_key_env", Value::String(key_env)));
+        }
     } else if cfg.origin("local.base_url") != Some(Origin::Default)
         && let Some(model) = options.local_model.as_deref()
     {
@@ -547,10 +554,7 @@ pub async fn auto(cfg: &mut Config, options: AutoOptions) -> Result<i32> {
             },
         )
         .map_err(|e| anyhow::anyhow!(e.message))?;
-        let key_env = cfg.str("local.api_key_env")?;
-        let key = (!key_env.is_empty())
-            .then(|| std::env::var(&key_env).ok())
-            .flatten();
+        let key = crate::credentials::listing_key(cfg, "local")?;
         let listing = backends::list_models(&endpoint, key.as_deref(), Duration::from_secs(5))
             .await
             .map_err(anyhow::Error::msg)?;
@@ -688,6 +692,8 @@ pub(crate) fn missing(cfg: &Config, frontier: bool, local: bool) -> Result<Vec<S
     }
     if local && !local_chosen(cfg)? {
         out.push("no local model is chosen".to_owned());
+    } else if local && let Err(e) = crate::credentials::listing_key(cfg, "local") {
+        out.push(e.to_string());
     }
     Ok(out)
 }
@@ -703,14 +709,11 @@ it: run `declass login chatgpt`"
                 .to_owned()
         }));
     }
+    if let Err(e) = crate::credentials::listing_key(cfg, "frontier") {
+        return Ok(Some(e.to_string()));
+    }
     if cfg.bool("frontier.api_key_saved")? {
-        let path = crate::saved_key_path("frontier");
-        return Ok((!path.metadata().is_ok_and(|m| m.len() > 0)).then(|| {
-            format!(
-                "the cloud model's key that `declass setup` saved is missing ({}): run `declass setup` to give it again",
-                path.display()
-            )
-        }));
+        return Ok(None);
     }
     let key_env = cfg.str("frontier.api_key_env")?;
     Ok((!key_env.is_empty() && !key_present(&key_env)).then(|| {
@@ -724,8 +727,8 @@ export it (Declass keeps only the variable's name), or run `declass setup` to gi
 /// Refuses a new run or session in a mode with a frontier when none can be
 /// used, before anything is probed or recorded: no cloud model is set up, or
 /// its credential is missing. `url` and `model` are the command line's
-/// `--frontier-url` and `--frontier-model`; an endpoint given there is used
-/// with whatever credential the first request finds.
+/// `--frontier-url` and `--frontier-model`; an override must match the recipient
+/// selected by the owner when a credential is configured.
 pub fn require_frontier(cfg: &Config, url: Option<&str>, model: Option<&str>) -> Result<()> {
     let url = url.map_or_else(|| cfg.str("frontier.base_url"), |u| Ok(u.to_owned()))?;
     let model = model.map_or_else(|| cfg.str("frontier.model"), |m| Ok(m.to_owned()))?;
@@ -734,9 +737,7 @@ pub fn require_frontier(cfg: &Config, url: Option<&str>, model: Option<&str>) ->
         "{}; `--mode local-only` uses only your local model",
         crate::NO_FRONTIER
     );
-    if url != cfg.str("frontier.base_url")? {
-        return Ok(());
-    }
+    crate::credentials::check_frontier(cfg, &url)?;
     match credential_problem(cfg)? {
         Some(problem) => anyhow::bail!(problem),
         None => Ok(()),

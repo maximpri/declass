@@ -6,6 +6,7 @@ use crate::pinned::PinnedParent;
 use sha2::{Digest, Sha256};
 use std::ffi::OsString;
 use std::io::Read;
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 pub fn sha256_hex(bytes: &[u8]) -> String {
@@ -37,7 +38,7 @@ pub fn read_file(root: &Path, rel: &Path, max: u64) -> Result<Vec<u8>, FsError> 
     let pinned = PinnedParent::open(root, rel, false)?;
     let file = pinned.open_read()?;
     let mut out = Vec::new();
-    file.take(max + 1)
+    file.take(max.saturating_add(1))
         .read_to_end(&mut out)
         .map_err(|e| FsError::io("read", pinned.path(), e))?;
     if out.len() as u64 > max {
@@ -52,22 +53,227 @@ pub fn read_file(root: &Path, rel: &Path, max: u64) -> Result<Vec<u8>, FsError> 
 
 /// Reads if present.
 pub fn read_optional(root: &Path, rel: &Path, max: u64) -> Result<Option<Vec<u8>>, FsError> {
-    let pinned = match PinnedParent::open(root, rel, false) {
-        Ok(p) => p,
-        Err(FsError::Io { .. }) => return Ok(None),
-        Err(e) => return Err(e),
-    };
-    if pinned.file_type()?.is_none() {
-        return Ok(None);
-    }
-    read_file(root, rel, max).map(Some)
+    Ok(image(root, rel, max)?.map(|i| i.bytes))
 }
 
 static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Writes `bytes` to `rel` atomically: temp file in the pinned parent, fsync,
-/// rename over the target, fsync the directory. The precondition is checked
-/// against the current content immediately before the rename.
+/// Bytes and permission bits read from the same file descriptor.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Image {
+    pub bytes: Vec<u8>,
+    pub mode: u32,
+}
+
+fn read_image(pinned: &PinnedParent, max: u64) -> Result<Option<Image>, FsError> {
+    if pinned.file_type()?.is_none() {
+        return Ok(None);
+    }
+    let file = pinned.open_read()?;
+    let mode = file
+        .metadata()
+        .map_err(|e| FsError::io("inspect", pinned.path(), e))?
+        .permissions()
+        .mode()
+        & 0o7777;
+    let mut bytes = Vec::new();
+    file.take(max.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|e| FsError::io("read", pinned.path(), e))?;
+    if bytes.len() as u64 > max {
+        return Err(FsError::io(
+            "read",
+            pinned.path(),
+            format!("file exceeds {max} bytes"),
+        ));
+    }
+    Ok(Some(Image { bytes, mode }))
+}
+
+/// Only actual absence counts as absence. Other inspection errors block rollback.
+pub fn image(root: &Path, rel: &Path, max: u64) -> Result<Option<Image>, FsError> {
+    match PinnedParent::open(root, rel, false) {
+        Ok(parent) => read_image(&parent, max),
+        Err(FsError::Io { errno: Some(n), .. }) if n == rustix::io::Errno::NOENT.raw_os_error() => {
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// A replacement staged in the pinned parent. The journal can durably record
+/// the pre-image and actual creation mode (including umask) before publication.
+pub struct PreparedWrite {
+    parent: PinnedParent,
+    temp: OsString,
+    original: Option<Image>,
+    mode: u32,
+    published: bool,
+}
+
+impl Drop for PreparedWrite {
+    fn drop(&mut self) {
+        if !self.published {
+            self.parent.remove_temp(&self.temp);
+        }
+    }
+}
+
+enum Mode {
+    Create(u32),
+    Restore(u32),
+}
+
+impl PreparedWrite {
+    pub fn stage(
+        root: &Path,
+        rel: &Path,
+        bytes: &[u8],
+        pre: &Precondition,
+        mode: u32,
+        max: u64,
+    ) -> Result<Self, FsError> {
+        Self::prepare(root, rel, bytes, pre, Mode::Create(mode), max)
+    }
+    fn prepare(
+        root: &Path,
+        rel: &Path,
+        bytes: &[u8],
+        pre: &Precondition,
+        mode: Mode,
+        max: u64,
+    ) -> Result<Self, FsError> {
+        let parent = PinnedParent::open(root, rel, true)?;
+        let original = read_image(&parent, max)?;
+        match (pre, &original) {
+            (Precondition::Any, _) | (Precondition::Absent, None) => {}
+            (Precondition::Absent, Some(_)) => {
+                return Err(FsError::Exists(rel.display().to_string()));
+            }
+            (Precondition::Sha256(expected), old) => {
+                let actual = old.as_ref().map(|i| sha256_hex(&i.bytes));
+                if actual.as_ref() != Some(expected) {
+                    return Err(FsError::Precondition {
+                        path: rel.display().to_string(),
+                        expected: expected.clone(),
+                        actual: actual.unwrap_or_else(|| "absent".into()),
+                    });
+                }
+            }
+        }
+        let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let temp = OsString::from(format!(".declass-tmp-{}-{n}", std::process::id()));
+        let (create, exact) = match mode {
+            Mode::Restore(bits) => (0o600, Some(bits)),
+            Mode::Create(bits) => match &original {
+                Some(old) => (0o600, Some(old.mode)),
+                None => (bits & 0o777, None),
+            },
+        };
+        let mut file = parent.create_temp(&temp, create)?;
+        let mut staged = Self {
+            parent,
+            temp,
+            original,
+            mode: 0,
+            published: false,
+        };
+        let path = staged.parent.path();
+        crate::fault::write_all(&mut file, "atomic write", path, bytes)
+            .map_err(|e| FsError::io("write", path, e))?;
+        // A replacement inherits ordinary permissions regardless of umask.
+        // Never copy set-id or other special bits to a new inode.
+        if let Some(bits) = exact {
+            file.set_permissions(std::fs::Permissions::from_mode(bits & 0o777))
+                .map_err(|e| FsError::io("set permissions", path, e))?;
+        }
+        staged.mode = file
+            .metadata()
+            .map_err(|e| FsError::io("inspect", path, e))?
+            .permissions()
+            .mode()
+            & 0o777;
+        file.sync_all().map_err(|e| FsError::io("sync", path, e))?;
+        Ok(staged)
+    }
+
+    pub fn before(&self) -> Option<&Image> {
+        self.original.as_ref()
+    }
+    pub fn mode(&self) -> u32 {
+        self.mode
+    }
+    pub fn published(&self) -> bool {
+        self.published
+    }
+
+    /// Retry only the directory sync if the rename already happened.
+    pub fn publish(&mut self) -> Result<(), FsError> {
+        if !self.published {
+            check_image(&self.parent, self.original.as_ref())?;
+            self.parent.rename_into_place(&self.temp)?;
+            self.published = true;
+        }
+        self.parent.sync()
+    }
+
+    pub fn receipt(mut self, bytes: &[u8]) -> WriteReceipt {
+        WriteReceipt {
+            before: self.original.as_ref().map(|i| sha256_hex(&i.bytes)),
+            after: sha256_hex(bytes),
+            before_bytes: self.original.take().map(|i| i.bytes),
+        }
+    }
+}
+
+fn check_image(parent: &PinnedParent, expected: Option<&Image>) -> Result<(), FsError> {
+    let max = expected.map_or(0, |i| i.bytes.len() as u64);
+    if read_image(parent, max)?.as_ref() != expected {
+        return Err(FsError::io(
+            "replace",
+            parent.path(),
+            "file or permissions changed since inspection",
+        ));
+    }
+    Ok(())
+}
+
+/// Recheck the inspected version immediately before removal or replacement.
+pub fn restore_checked(
+    root: &Path,
+    rel: &Path,
+    expected: Option<&Image>,
+    before: Option<&Image>,
+) -> Result<(), FsError> {
+    if let Some(before) = before {
+        let mut stage = PreparedWrite::prepare(
+            root,
+            rel,
+            &before.bytes,
+            &Precondition::Any,
+            Mode::Restore(before.mode),
+            expected.map_or(0, |i| i.bytes.len() as u64),
+        )?;
+        if stage.before() != expected {
+            return Err(FsError::io(
+                "restore",
+                rel,
+                "file or permissions changed since inspection",
+            ));
+        }
+        stage.publish()
+    } else {
+        let parent = PinnedParent::open(root, rel, false)?;
+        check_image(&parent, expected)?;
+        if expected.is_some() {
+            parent.remove()?;
+            parent.sync()?;
+        }
+        Ok(())
+    }
+}
+
+/// Writes a regular file atomically, preserving ordinary mode bits on edits.
 pub fn atomic_write(
     root: &Path,
     rel: &Path,
@@ -75,57 +281,9 @@ pub fn atomic_write(
     pre: &Precondition,
     mode: u32,
 ) -> Result<WriteReceipt, FsError> {
-    let pinned = PinnedParent::open(root, rel, true)?;
-    let before_bytes = match pinned.file_type()? {
-        None => None,
-        Some(rustix::fs::FileType::RegularFile) => {
-            let mut buf = Vec::new();
-            pinned
-                .open_read()?
-                .read_to_end(&mut buf)
-                .map_err(|e| FsError::io("read", pinned.path(), e))?;
-            Some(buf)
-        }
-        Some(rustix::fs::FileType::Symlink) => {
-            return Err(FsError::Symlink(pinned.path().to_path_buf()));
-        }
-        Some(_) => return Err(FsError::NotAFile(rel.display().to_string())),
-    };
-    let before = before_bytes.as_deref().map(sha256_hex);
-    match (pre, &before) {
-        (Precondition::Any, _) | (Precondition::Absent, None) => {}
-        (Precondition::Absent, Some(_)) => return Err(FsError::Exists(rel.display().to_string())),
-        (Precondition::Sha256(expected), actual)
-            if actual.as_deref() != Some(expected.as_str()) =>
-        {
-            return Err(FsError::Precondition {
-                path: rel.display().to_string(),
-                expected: expected.clone(),
-                actual: actual.clone().unwrap_or_else(|| "absent".into()),
-            });
-        }
-        _ => {}
-    }
-    let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let temp = OsString::from(format!(".declass-tmp-{}-{n}", std::process::id()));
-    let result = (|| {
-        let mut f = pinned.create_temp(&temp, mode)?;
-        crate::fault::write_all(&mut f, "atomic write", pinned.path(), bytes)
-            .map_err(|e| FsError::io("write", pinned.path(), e))?;
-        f.sync_all()
-            .map_err(|e| FsError::io("sync", pinned.path(), e))?;
-        pinned.rename_into_place(&temp)?;
-        pinned.sync()
-    })();
-    if result.is_err() {
-        pinned.remove_temp(&temp);
-    }
-    result?;
-    Ok(WriteReceipt {
-        before,
-        after: sha256_hex(bytes),
-        before_bytes,
-    })
+    let mut staged = PreparedWrite::stage(root, rel, bytes, pre, mode, u64::MAX)?;
+    staged.publish()?;
+    Ok(staged.receipt(bytes))
 }
 
 /// Removes a regular file under `root`.
@@ -363,5 +521,42 @@ mod tests {
         assert_eq!(read_optional(&p, Path::new("nope/none"), 10).unwrap(), None);
         remove_file(&p, Path::new("big")).unwrap();
         assert!(!p.join("big").exists());
+    }
+
+    #[test]
+    fn replaces_with_the_original_ordinary_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = root();
+        let p = d.path().canonicalize().unwrap();
+        let rel = Path::new("script");
+        for mode in [0o600, 0o644, 0o700, 0o755, 0o4755] {
+            std::fs::write(p.join(rel), b"initial").unwrap();
+            std::fs::set_permissions(p.join(rel), std::fs::Permissions::from_mode(mode)).unwrap();
+            atomic_write(&p, rel, b"next", &Precondition::Any, 0o644).unwrap();
+            assert_eq!(
+                std::fs::metadata(p.join(rel)).unwrap().permissions().mode() & 0o7777,
+                mode & 0o777
+            );
+            restore(&p, rel, Some(b"old")).unwrap();
+            assert_eq!(
+                std::fs::metadata(p.join(rel)).unwrap().permissions().mode() & 0o7777,
+                mode & 0o777
+            );
+        }
+    }
+
+    #[test]
+    fn a_staged_write_rechecks_the_target_before_publication() {
+        let d = root();
+        let ws = d.path().canonicalize().unwrap();
+        let rel = Path::new("script");
+        let mut staged =
+            PreparedWrite::stage(&ws, rel, b"agent", &Precondition::Absent, 0o644, 100).unwrap();
+        std::fs::write(ws.join(rel), b"operator").unwrap();
+        assert!(staged.publish().is_err());
+        assert!(!staged.published());
+        drop(staged);
+        assert_eq!(std::fs::read(ws.join(rel)).unwrap(), b"operator");
+        assert_eq!(std::fs::read_dir(ws).unwrap().count(), 1);
     }
 }

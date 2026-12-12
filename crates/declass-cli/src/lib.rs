@@ -23,7 +23,6 @@ use declass_boundary::policy::Policy;
 use declass_boundary::view::PassThrough;
 use declass_boundary::{GatedFrontier, OutboundGate};
 use declass_config::{Config, Target};
-use declass_provider::saved_key::SavedKey;
 use declass_provider::{ChatProvider, Dialect, ProviderConfig, Role};
 use futures_util::FutureExt;
 use serde::{Deserialize, Serialize};
@@ -39,6 +38,7 @@ mod acp;
 mod approve;
 mod attachments;
 mod chat;
+mod credentials;
 mod doctor;
 mod egress;
 mod embedding;
@@ -56,6 +56,7 @@ mod operations;
 mod overrides;
 mod plugins;
 mod privacy;
+mod recovery;
 mod scan;
 #[cfg(test)]
 mod scoped_instruction_tests;
@@ -179,6 +180,8 @@ enum Cmd {
     },
     /// Browse saved sessions and runs, or read one conversation. No model calls.
     History(history::Args),
+    /// Inspect interrupted file writes or resolve a conflict by operation number.
+    Recover(recovery::Args),
     /// Discover local servers and frontier credentials, choose models, and save one audited setup.
     Setup {
         /// Cloud provider to use when several API keys are present.
@@ -423,6 +426,9 @@ enum ConfigCmd {
 
 #[derive(Debug, Serialize, Deserialize)]
 struct RunManifest {
+    /// Original recipients and credential sources. Never contains token values.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    providers: Option<credentials::Bindings>,
     run_id: String,
     mode: Mode,
     objective: String,
@@ -468,6 +474,12 @@ fn workspace(cli: &Cli) -> Result<PathBuf> {
 /// program's policy layer when it has one (a policy that fails to load or
 /// verify is an error: nothing runs without it).
 fn load_config(ws: &Path, emb: &Embedding) -> Result<Config> {
+    if let Err(e) = declass_boundary::audit::settings::recover(
+        &declass_config::owner_config_path(),
+        &config_audit_path(),
+    ) {
+        eprintln!("warning: pending config audit could not be recovered: {e}");
+    }
     let cfg = Config::load_with(
         &declass_config::owner_config_path(),
         Some(&ws.join(".declass/config.toml")),
@@ -516,6 +528,48 @@ fn new_run_id() -> String {
 struct RunLimits {
     deadline: tokio::time::Instant,
     interrupted: Arc<AtomicBool>,
+}
+
+impl RunLimits {
+    /// Session providers are reused across turns. Bound startup separately,
+    /// including synchronous local checks made while priming the boundary.
+    async fn setup<F: std::future::Future>(
+        &self,
+        deadline: tokio::time::Instant,
+        work: F,
+    ) -> Option<F::Output> {
+        use declass_boundary::model::Clock;
+        let deadline = deadline.min(self.deadline);
+        let output = Clock::scope(
+            deadline,
+            self.interrupted.clone(),
+            Clock::bounded(Box::pin(work)),
+        )
+        .await;
+        output.filter(|_| {
+            !self.interrupted.load(Ordering::SeqCst) && tokio::time::Instant::now() < deadline
+        })
+    }
+
+    fn setup_stop(&self, which: &str) -> Terminal {
+        if self.interrupted.load(Ordering::SeqCst) {
+            Terminal::Failed {
+                reason: declass_agent::run::INTERRUPTED.into(),
+            }
+        } else {
+            Terminal::BudgetStopped {
+                which: which.into(),
+            }
+        }
+    }
+}
+
+fn previous_stats(run_dir: &Path) -> declass_agent::RunStats {
+    std::fs::read(run_dir.join("summary.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .and_then(|mut summary| serde_json::from_value(summary.get_mut("stats")?.take()).ok())
+        .unwrap_or_default()
 }
 
 fn limit_retries(pc: &mut ProviderConfig, limits: Option<&RunLimits>) {
@@ -596,53 +650,24 @@ pub(crate) fn frontier_credential(cfg: &Config, pc: &mut ProviderConfig) -> Resu
             chatgpt::Issuer::openai(),
         )));
         pc.chatgpt_plan = true;
-    } else if cfg.bool("frontier.api_key_saved")? {
-        pc.api_key_env = None;
-        pc.token = Some(Arc::new(SavedKey::new(saved_key_path("frontier"))));
     } else {
-        let key_env = cfg.str("frontier.api_key_env")?;
-        if !key_env.is_empty() {
-            pc.api_key_env = Some(key_env);
-        }
+        credentials::attach(cfg, "frontier", pc)?;
     }
     Ok(())
 }
 
-/// Where `declass setup` keeps a pasted API key for `role` (`frontier` or
-/// `local`): Declass's credentials directory, owner-only, which no sandboxed
-/// command may read.
-pub(crate) fn saved_key_path(role: &str) -> PathBuf {
-    declass_config::owner_credentials_dir()
-        .join(role)
-        .join("api_key")
-}
-
-/// Saves a pasted API key for `role`, readable by its owner only.
-pub(crate) fn save_key(role: &str, key: &str) -> Result<()> {
-    let path = saved_key_path(role);
-    let dir = path.parent().expect("a key file has a directory");
-    declass_fs::private::ensure_private_dir(&declass_config::owner_credentials_dir())?;
-    declass_fs::private::ensure_private_dir(dir)?;
-    declass_fs::private::write_private(&path, key.trim().as_bytes())?;
-    Ok(())
-}
-
-/// The local server's key: the saved one (`local.api_key_saved`), else the
-/// variable `local.api_key_env` names (or `override_env` for one run).
 pub(crate) fn local_credential(
     cfg: &Config,
     pc: &mut ProviderConfig,
-    override_env: Option<String>,
+    over: Option<&LocalOverride>,
 ) -> Result<()> {
-    if override_env.is_none() && cfg.bool("local.api_key_saved")? {
-        pc.token = Some(Arc::new(SavedKey::new(saved_key_path("local"))));
+    if let Some(local) = over {
+        // Bootstrap found its own loopback endpoint. No credential from
+        // the configured local provider is applicable, even as a fallback.
+        pc.api_key_env = credentials::discovered_env(local)?;
         return Ok(());
     }
-    let key_env = override_env.unwrap_or(cfg.str("local.api_key_env")?);
-    if !key_env.is_empty() {
-        pc.api_key_env = Some(key_env);
-    }
-    Ok(())
+    credentials::attach(cfg, "local", pc)
 }
 
 /// The local model provider and the audit event recording why its endpoint is
@@ -675,7 +700,7 @@ fn local_provider(
         },
     );
     limit_retries(&mut pc, limits);
-    local_credential(cfg, &mut pc, over.and_then(|o| o.api_key_env.clone()))?;
+    local_credential(cfg, &mut pc, over)?;
     if declass_provider::endpoint::is_plaintext_remote(&url) {
         eprintln!(
             "warning: the local model endpoint {url} is a remote host over plain HTTP (allowed by local.allow_plaintext); sensitive content crosses the network unencrypted"
@@ -810,6 +835,20 @@ fn policy(cfg: &Config) -> Result<Policy> {
     })
 }
 
+fn attach_progress(
+    oversight: &mut declass_agent::Oversight,
+    watch: Option<&Arc<term::watch::Watch>>,
+    live: bool,
+) {
+    // Only take the approver if a live status line needs pausing.
+    if live
+        && let Some(w) = watch
+        && let Some(a) = oversight.approver.take()
+    {
+        oversight.approver = Some(term::watch::holding(a, w.clone()));
+    }
+}
+
 async fn execute(
     ws: PathBuf,
     manifest: RunManifest,
@@ -819,6 +858,7 @@ async fn execute(
 ) -> Result<i32> {
     let _lock = declass_fs::lock::WorkspaceLock::acquire(&ws)?;
     let cfg = load_config(&ws, emb)?;
+    overrides::check(&cfg, &manifest)?;
     // Before anything starts: with approval on and no terminal, the run is refused.
     let mut oversight = approve::oversight(&cfg)?;
     // Progress on standard error: live on a terminal, else compact lines.
@@ -829,14 +869,7 @@ async fn execute(
         "frontier"
     };
     let watch = (!quiet).then(|| term::watch::Watch::start(live, worker));
-    if let (Some(w), Some(a)) = (&watch, oversight.approver.take()) {
-        // A question on the terminal pauses the status line.
-        oversight.approver = Some(if live {
-            term::watch::holding(a, w.clone())
-        } else {
-            a
-        });
-    }
+    attach_progress(&mut oversight, watch.as_ref(), live);
     let run_dir = ws.join(".declass/runs").join(&manifest.run_id);
     declass_fs::private::ensure_private_dir(&run_dir)?;
     declass_fs::private::ensure_private_dir(&ws.join(".declass/tmp"))?;
@@ -968,10 +1001,18 @@ async fn start(
     watch: Option<&Arc<term::watch::Watch>>,
     hooks: &declass_agent::Hooks,
 ) -> Result<(Terminal, declass_agent::RunStats)> {
-    let p = prepare(
-        ws, manifest, cfg, oversight, run_dir, limits, audit, hooks, false,
-    )
-    .await?;
+    let Some(prepared) = limits
+        .setup(
+            limits.deadline,
+            prepare(
+                ws, manifest, cfg, oversight, run_dir, limits, audit, hooks, false,
+            ),
+        )
+        .await
+    else {
+        return Ok((limits.setup_stop("wall_clock"), previous_stats(run_dir)));
+    };
+    let p = prepared?;
     if let Some(w) = watch {
         if let Some(e) = &p.engine {
             let e = e.clone();
@@ -1135,6 +1176,9 @@ async fn prepare(
     if let Some(e) = &engine {
         let files = git.list_files(ws).unwrap_or_default();
         let primed = e.prime(ws, &files, &manifest.objective);
+        if declass_boundary::model::Clock::current().is_some_and(|c| c.stopped()) {
+            bail!("security engine setup interrupted");
+        }
         eprintln!("security engine: indexed {primed} sensitive file(s)");
         for notice in [note_unindexed(e), note_classified(e)]
             .into_iter()
@@ -1149,7 +1193,9 @@ async fn prepare(
     frontier
         .audit()
         .set_wait(Some(Arc::new(declass_agent::host::HostPolicy::until(
-            limits.deadline.into_std(),
+            declass_boundary::model::Clock::current()
+                .map_or(limits.deadline, |c| c.deadline)
+                .into_std(),
             Some(limits.interrupted.clone()),
         ))));
     *audit = Some(frontier.audit().clone());
@@ -1178,6 +1224,9 @@ async fn prepare(
     } else {
         security_review::settings(cfg, ws, lsp.clone())?
     };
+    // A local diff baseline contains private source. Avoid collecting it
+    // when the active mode has no local reviewer.
+    review.local_diff &= manifest.mode == Mode::Hybrid && cfg.bool("local.enabled")?;
     if review.enabled {
         review.second = security_review::second(
             cfg,
@@ -1598,6 +1647,7 @@ command are for a session (`declass` alone); give a command its own options afte
             )
             .await
         }
+        Cmd::Recover(args) => recovery::run(&ws, args, emb),
         Cmd::History(args) => {
             history::show(&ws, args)?;
             Ok(0)
@@ -1622,7 +1672,7 @@ command are for a session (`declass` alone); give a command its own options afte
                         0
                     }
                     declass_tui::setup::Outcome::Cancelled => {
-                        eprintln!("setup cancelled; nothing was saved");
+                        eprintln!("setup cancelled. No model settings were saved");
                         2
                     }
                 });
@@ -1717,6 +1767,7 @@ Add --no-privacy to confirm, or use --mode hybrid."
                 None
             };
             let manifest = RunManifest {
+                providers: None,
                 run_id: new_run_id(),
                 mode,
                 objective,
@@ -1728,7 +1779,8 @@ Add --no-privacy to confirm, or use --mode hybrid."
                 session: false,
                 images: attached,
                 files: Vec::new(),
-            };
+            }
+            .bind(&cfg)?;
             overrides::check(&cfg, &manifest)?;
             eprintln!("run {} ({})", manifest.run_id, manifest.mode.as_str());
             execute(ws, manifest, false, quiet, emb).await
@@ -2035,6 +2087,30 @@ fn not_a_value(key: &str, value: &str, project: bool) -> String {
 mod acceptance_cli_tests {
     use super::*;
     use clap::Parser;
+
+    #[test]
+    fn quiet_preserves_the_terminal_approver() {
+        struct Terminal;
+        impl declass_agent::Approver for Terminal {
+            fn approve(&self, _: &declass_agent::oversight::Action) -> bool {
+                true
+            }
+        }
+        for live in [false, true] {
+            let approver: Arc<dyn declass_agent::Approver> = Arc::new(Terminal);
+            let mut oversight = declass_agent::Oversight {
+                approver: Some(approver.clone()),
+                ..Default::default()
+            };
+            attach_progress(&mut oversight, None, live);
+            assert!(
+                oversight
+                    .approver
+                    .as_ref()
+                    .is_some_and(|a| Arc::ptr_eq(a, &approver))
+            );
+        }
+    }
 
     #[test]
     fn goals_have_bounded_turns_and_history_needs_no_provider_options() {

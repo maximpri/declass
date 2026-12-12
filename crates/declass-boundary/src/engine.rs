@@ -639,6 +639,9 @@ impl Engine {
             st.public_words.extend(public_terms(&paths));
             st.overlap.add_public(&paths);
             for f in files {
+                if crate::model::Clock::current().is_some_and(|c| c.stopped()) {
+                    return 0;
+                }
                 let path = Path::new(f);
                 if self.is_sensitive(path) {
                     continue;
@@ -661,6 +664,9 @@ impl Engine {
             .map(|f| (f, true))
             .chain(unlisted.iter().map(|f| (f, false)))
         {
+            if crate::model::Clock::current().is_some_and(|c| c.stopped()) {
+                return primed;
+            }
             let path = Path::new(f);
             if !self.is_sensitive(path) {
                 continue;

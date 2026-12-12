@@ -1,6 +1,34 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 # Changelog
 
+## 0.4.1 — 2026-12-12
+
+This patch protects saved credentials when you change providers, preserves manual edits
+during recovery and makes incomplete CI scans visible. Run `declass doctor` after upgrading.
+See the [upgrade guide](docs/USAGE.md#upgrade-existing-credentials-and-sessions) for older keys.
+
+### Credentials, recovery and limits
+
+- Bind provider keys to their configured recipient. Refuse conflicting resume flags and
+  unverifiable credential reuse. Preserve old history and key files. See [DECLASS-2026-055](SECURITY.md#advisories-and-fixed-leak-classes).
+- Check interrupted edits and undo ranges against the saved versions before restoring.
+  Preserve ordinary file permissions. Use `declass recover RUN_ID` or `/recover` for
+  [explicit decisions](docs/OPERATIONS.md#resolve-interrupted-writes).
+- Share deadlines across the turn, including retries and child work. Charge logical
+  requests before dispatch and include second opinions in the remaining allowance.
+
+### Configuration, review and CI
+
+- Validate and publish owner settings as a batch. Retry missing configuration audit entries.
+- Report a successful Git commit even if updating the working index then fails.
+- Exit 2 for incomplete exposure reports, including unreadable files and Git failures.
+  Keep approval prompts when hiding progress with `--quiet`.
+- Capture the review baseline when execution starts. Include changes made by commands
+  and report the extent of local review.
+- Discard incomplete tool calls when a response reaches its output limit.
+- Update the locked versions of `serde_json`, `url` and `form_urlencoded`.
+- Record host validation and unsigned packaging results with `./cicd.sh qualify`.
+
 ## 0.4.0 — 2026-11-16
 
 Use Declass from an editor, run `declass exposure` in CI, and close fourteen leak and isolation

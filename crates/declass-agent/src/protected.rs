@@ -54,6 +54,7 @@ pub async fn edit_protected(
     let mut feedback: Option<String> = None;
     let mut last_error = String::new();
     for attempt in 1..=ATTEMPTS {
+        crate::tools::require_time()?;
         let bytes = declass_fs::read_file(ctx.workspace, &rel, MAX_READ_BYTES).map_err(fs_err)?;
         let current =
             String::from_utf8(bytes.clone()).map_err(|_| "file is not valid UTF-8".to_owned())?;
@@ -79,6 +80,7 @@ pub async fn edit_protected(
         if let (Some((path, content)), false) = (tests, tests_written) {
             let test_rel = declass_fs::resolve_writable(ctx.workspace, path).map_err(fs_err)?;
             let content = ctx.presenter.resolve_for_write(&test_rel, content)?;
+            crate::tools::require_time()?;
             let receipt = ctx
                 .journal
                 .write(
@@ -91,6 +93,7 @@ pub async fn edit_protected(
             crate::tools::record_write(ctx, "edit_protected", &test_rel, &receipt);
             tests_written = true;
         }
+        crate::tools::require_time()?;
         let pre = Precondition::Sha256(declass_fs::sha256_hex(&bytes));
         let receipt = ctx
             .journal

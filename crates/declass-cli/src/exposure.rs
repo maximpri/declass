@@ -703,6 +703,7 @@ pub(crate) fn collect(ws: &Path, cfg: &Config, options: &Options) -> Result<Repo
                 Excluded directories, symlinks and special files are not read.",
         complete: walked
             && classifier.derived_known()
+            && tree.not_scanned.unreadable == 0
             && !tree.failed
             && history.as_ref().is_none_or(|h| h.complete),
         files_scanned: tree.files_scanned,
@@ -886,7 +887,7 @@ impl Report {
         }
         if !self.complete {
             lines.push(format!(
-                "Attention: incomplete (more than {} entries or {} directory levels, an unreadable directory, a non-UTF8 name, unreadable derived classifications{}).",
+                "Attention: incomplete (more than {} entries or {} directory levels, an unreadable file or directory, a non-UTF8 name, unreadable derived classifications{}).",
                 self.limits.entries,
                 self.limits.depth,
                 if self.history.is_some() {
@@ -1166,6 +1167,35 @@ mod tests {
         assert!(text.contains("\n  it's \"quoted\".txt\n"), "{text}");
         assert!(text.contains("\n  tab\\there.txt\n"), "{text}");
         assert!(text.contains("\n  two\\nlines.txt\n"), "{text}");
+    }
+
+    #[test]
+    fn unreadable_regular_file_fails_even_with_no_findings() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = tempfile::tempdir().unwrap();
+        let ws = t.path().join("ws");
+        std::fs::create_dir(&ws).unwrap();
+        let file = ws.join("private.txt");
+        std::fs::write(&file, "no findings").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::File::open(&file).is_ok() {
+            return;
+        } // privileged runner
+        let r = collect(
+            &ws,
+            &config(t.path(), ""),
+            &Options {
+                fail_on: FailOn::Never,
+                history: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(r.not_scanned.unreadable, 1);
+        assert_eq!(r.code(), 2);
+        let out = sarif::log(&r, "0.4.0");
+        assert_eq!(out["runs"][0]["properties"]["complete"], false);
+        assert_eq!(out["runs"][0]["properties"]["unreadableFiles"], 1);
+        assert!(r.render(false).contains("unreadable file"));
     }
 
     #[test]

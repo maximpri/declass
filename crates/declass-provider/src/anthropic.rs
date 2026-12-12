@@ -596,6 +596,18 @@ mod tests {
     }
 
     #[test]
+    fn truncated_calls_drop_signed_replay() {
+        let mut events = STREAM[..12].to_vec();
+        events.push(r#"{"type":"message_delta","delta":{"stop_reason":"max_tokens"}}"#);
+        events.push(r#"{"type":"message_stop"}"#);
+        let r = assembled(&events);
+        assert_eq!(r.stop, StopReason::Length);
+        assert!(
+            matches!(r.to_item(), Item::Assistant { text, tool_calls, replay: None, reasoning: None } if text == "Reading it." && tool_calls.is_empty())
+        );
+    }
+
+    #[test]
     fn assembles_thinking_text_tool_use_and_cache_usage() {
         let r = assembled(STREAM);
         assert_eq!(r.id.as_deref(), Some("msg_1"));

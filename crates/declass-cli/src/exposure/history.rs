@@ -261,12 +261,19 @@ fn read(
     history: &mut History,
 ) -> Result<(), Stop> {
     let git = Git::locate().map_err(|_| Stop::Failed("git is not installed"))?;
-    if !git.is_repository(ws) {
-        return Err(Stop::None("not a git repository"));
-    }
     let prefix = git
         .run(ws, &["rev-parse", "--show-prefix"], NO_FETCH, None)
-        .map_err(|_| Stop::Failed("git could not read the repository"))?;
+        .map_err(|error| {
+            // Only a positively identified non-repository is an intentional
+            // exclusion. A damaged .git directory can produce the same diagnostic.
+            let plain = matches!(error, declass_git::GitError::Failed { ref message, .. }
+                if message.starts_with("fatal: not a git repository"))
+                && ws.ancestors().all(|dir| {
+                    matches!(dir.join(".git").symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+                });
+            if plain { Stop::None("not a git repository") }
+            else { Stop::Failed("git could not read the repository") }
+        })?;
     let prefix = String::from_utf8(prefix)
         .map_err(|_| Stop::Failed("the workspace's name in the repository is not UTF-8"))?;
     let candidates = list(
@@ -833,6 +840,19 @@ mod tests {
 
     fn history(r: &Report) -> &History {
         r.history.as_ref().unwrap()
+    }
+
+    #[test]
+    fn failed_repository_lookup_is_incomplete_but_a_plain_folder_is_valid() {
+        let t = tempfile::tempdir().unwrap();
+        let ws = t.path().join("ws");
+        std::fs::create_dir(&ws).unwrap();
+        let read = || report(&ws, t.path(), 100, 1 << 20);
+        assert!(read().complete);
+        write(&ws, ".git", "invalid worktree record");
+        let r = read();
+        assert!(!history(&r).complete);
+        assert_eq!(r.code(), 2);
     }
 
     /// Git lists each blob once, under the first path it meets; the report

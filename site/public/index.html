@@ -218,7 +218,7 @@
             <div class="stats">
               <div>
                 <strong>89.3%</strong>
-                <span>of hidden tests passed with Declass</span>
+                <span>mean hidden-test score across 27 Declass cases</span>
                 <em>96.5% for the same model with no protection</em>
               </div>
               <div>
@@ -230,7 +230,8 @@
             <p class="caveat">
               Nine coding tasks, each with planted private data (customer
               records, credentials, logs, proprietary pricing), run three times
-              with Declass and three times without. Most of the gap comes from
+              with Declass and three times without on the October 4 benchmark build
+              (<code>b9eb511d</code>). Each case counts equally. Most of the gap comes from
               two Declass runs that scored zero, both counted. The tasks are
               mine, it's one cloud model, and three runs per task is a small
               sample.

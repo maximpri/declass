@@ -616,7 +616,17 @@ stop it first",
         if self.failed {
             return Err(could_not(&"Declass stopped unexpectedly"));
         }
+        // The previous invocation may have ended with a cancelled turn.
+        // Clear that interrupt before publishing this invocation as busy.
+        // Prompt numbers retain cancellation that raced startup.
+        flags.interrupted.store(false, Ordering::SeqCst);
         flags.outstanding.fetch_add(1, Ordering::SeqCst);
+        if flags.cancelled(number) {
+            flags.answered();
+            return Ok(Some(json!(PromptResult {
+                stop_reason: StopReason::Cancelled
+            })));
+        }
         let (tx, rx) = unbounded_channel();
         let start = Start {
             shared: self.shared.clone(),
@@ -660,6 +670,12 @@ stop it first",
         let cfg = load_config(ws, &self.emb).map_err(error)?;
         let how = if resume {
             let manifest = chat::resumed(ws, Some(id.to_owned())).map_err(error)?;
+            if self.mode.is_some_and(|mode| mode != manifest.mode) {
+                return Err(format!(
+                    "--mode conflicts with the saved session mode {}",
+                    manifest.mode.as_str()
+                ));
+            }
             crate::overrides::check(&cfg, &manifest).map_err(error)?;
             How::Resume(Box::new(manifest))
         } else {
@@ -894,11 +910,23 @@ async fn hold(start: Start, first: Prompt, mut prompts: UnboundedReceiver<Prompt
         Terminal::Failed { reason } => format!("this turn failed: {reason}"),
         _ => "this turn failed: the session ended".to_owned(),
     };
-    let first = editor
-        .first
-        .take()
-        .map(|p| p.id)
-        .or_else(|| editor.current.take());
+    let mut cancelled_setup = false;
+    let first = match editor.first.take() {
+        Some(prompt) if flags.cancelled(prompt.number) => {
+            // Cancellation while priming the session has no turn to answer it.
+            flags.answered();
+            shared.wire.respond(
+                &prompt.id,
+                PromptResult {
+                    stop_reason: StopReason::Cancelled,
+                },
+            );
+            cancelled_setup = true;
+            None
+        }
+        Some(prompt) => Some(prompt.id),
+        None => editor.current.take(),
+    };
     refuse(&mut editor.prompts, first, &why);
     *lock(&flags.steering) = None;
     if let Err(e) =
@@ -916,6 +944,7 @@ async fn hold(start: Start, first: Prompt, mut prompts: UnboundedReceiver<Prompt
         Terminal::Completed { .. } => Phase::Ended(format!("session {id} was closed")),
         // Left open, stopped by a limit, or failed after a turn: it resumes.
         _ if declass_agent::resumable(&run_dir).is_ok() => Phase::Open,
+        _ if cancelled_setup => before(),
         Terminal::Failed { reason } => Phase::Ended(format!("session {id} stopped: {reason}")),
         _ => Phase::Ended(format!("session {id} cannot be continued")),
     }

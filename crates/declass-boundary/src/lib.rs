@@ -40,6 +40,7 @@ pub use gate::{GateError, GatedFrontier, OutboundCheck, OutboundFilter, Outbound
 /// Types the agent needs, re-exported so the agent crate does not depend on
 /// the provider crate (and so cannot construct an ungated provider).
 pub mod model {
+    pub use declass_provider::execution::Clock;
     pub use declass_provider::image::{
         DEFAULT_MAX_SIDE, MAX_INPUT_BYTES, has_image_extension, prepare as prepare_image, sniff,
         solid_png,

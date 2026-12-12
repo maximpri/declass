@@ -646,17 +646,31 @@ impl App {
     }
 
     fn commit(&mut self, p: Proposal, confirmed: bool) {
-        let result = self
-            .cfg
-            .apply(p.target, &p.key, p.new.clone(), confirmed)
-            .map_err(anyhow::Error::from)
-            .and_then(|change| {
-                record_config_change(&self.paths.config_audit(), &change, p.target, confirmed)?;
-                Ok(())
-            });
+        let result = if p.target == Target::Owner {
+            let mut changes = vec![(p.key.as_str(), p.new.clone())];
+            changes.extend(std::mem::take(&mut self.queued));
+            declass_boundary::audit::settings::commit(
+                &mut self.cfg,
+                &self.paths.config_audit(),
+                &changes,
+                confirmed,
+                || Ok(()),
+            )
+            .map(|out| out.warning)
+        } else {
+            self.cfg
+                .apply(p.target, &p.key, p.new.clone(), confirmed)
+                .map_err(|e| e.to_string())
+                .map(|change| {
+                    record_config_change(&self.paths.config_audit(), &change, p.target, confirmed)
+                        .err()
+                        .map(|e| format!("Project settings saved. Audit failed: {e}"))
+                })
+        };
         let applied = result.is_ok();
         self.status = match result {
-            Ok(()) => format!(
+            Ok(Some(warning)) => warning,
+            Ok(None) => format!(
                 "{} = {} written to the {} config{}; recorded in the config audit log",
                 p.key,
                 p.new,

@@ -35,7 +35,8 @@ declass audit events               # security events as JSON lines for a SIEM (S
 declass run "fix the failing billing export"      # one-shot: work to a terminal state, no conversation
 declass run --check 'cargo test --offline' "fix the export"  # require a passing check at finish
 declass --check 'npm test' "build the page"  # the same contract for a session
-declass run --quiet "..."          # the same without progress on standard error (the summary is unchanged)
+declass run --quiet "..."          # hide progress while keeping approvals and the summary
+declass recover RUN_ID             # inspect unresolved file conflicts without calling a model
 declass run --image shot.png "fix this layout bug"  # attach an image (repeatable; --image-public: see Images)
 declass audit show <run>           # see exactly what was sent to the frontier, and the security events
 declass audit verify <run>         # check the hash chain and its anchor
@@ -307,8 +308,9 @@ declass config set review.block_high true  # optional finish enforcement; requir
 ```
 
 Scanning does not require `review.enabled`; that setting adds review to `finish` after ordinary
-checks pass. Findings compare against a private run-start snapshot, including pre-existing dirty
-files. Resume retains that baseline. A rule-confirmed high finding can enter the normal repair
+checks pass. The private snapshot is taken before the first execution turn, including when a
+session starts in read-only planning. It captures pre-existing dirty files. Resume reuses the
+snapshot. If it is missing after execution started, start a new run for enforced review. A rule-confirmed high finding can enter the normal repair
 loop when enforcement is enabled. Model opinions cannot create a blocker or hide a finding.
 
 Reports live at `.declass/runs/<id>/security-review.json`. Repository scans also write
@@ -318,7 +320,15 @@ source or commit changing during review prevents completion. Incomplete
 coverage is explicit; an empty report is not a security certificate. A background process killed
 without cleanup can leave a running status; inspect its PID and start a new scan.
 
-Local review defaults to protected code and privacy flows. `review.local_open = true` also asks
+In hybrid mode with a local model, `review.local_diff` separately compares the workspace
+before execution and at finish. This includes command edits, new files and deletions, including
+outside git. The inventory covers up to 20,000 entries, 256 KiB per file and 16 MiB total.
+Build and dependency directories are excluded. The private snapshot can contain raw source.
+Purge the run to remove it. For older sessions without a baseline the journal can supply
+partial coverage. The summary distinguishes reviewed files, exclusions, unavailable files
+and skipped reviews. These findings are advisory.
+
+For the rule-based review, local opinions default to protected code and privacy flows. `review.local_open = true` also asks
 the local model about ordinary open-code candidates; measurements have not shown an accuracy
 gain there. `review.max_candidates` limits local opinions (default 16). Configured sandboxed
 language servers supply bounded context when `review.references` is true. They are not installed
@@ -517,7 +527,11 @@ everything said and done so far.
   --resume` continues the latest open one (with a recap of its last turns), `--resume <id>` a given
   one, also after a crash. A normal exit records `open` in the summary and audit end event.
   History also recognizes older normal exits without rewriting their saved logs; actual failures
-  and interrupted turns retain their own status.
+  and interrupted turns retain their own status. Omit mode, model and endpoint overrides when
+  resuming or supply matching values. Start a new session to use a different provider.
+- **Recovery.** Use `/recover` to list conflicts or run `declass recover RUN_ID` outside the
+  session. Choose `--keep-current N` or `--restore N` for each operation. See the
+  [recovery guide](OPERATIONS.md#resolve-interrupted-writes) before restoring.
 - **Text attachments.** Drag a Markdown or other UTF-8 text file into the input, or enter
   `/attach /path/to/spec.md`, then send your instruction. Declass confirms the filename and size;
   quoted paths and shell-escaped spaces/parentheses work. The file is snapshotted when attached,
@@ -534,7 +548,9 @@ everything said and done so far.
   `session.wall_clock_minutes` (time declass works; time waiting for you does not count). The
   request limits bound how much a runaway or steered agent can send to the frontier; they count
   the agent's own requests, its sub-agents' and security second opinions (a retried attempt is not
-  another request). A turn stopped by a limit leaves the session open; a used-up session limit
+  another request). A request is charged before dispatch. Interruption or a restart cannot
+  refund it. Local work and retries share the turn deadline. A turn stopped by a limit
+  leaves the session open. A used-up session limit
   ends it until the limit is raised. `oversight.approve` and commits ask in a
   dialog (No is the default; ↑↓ or y/n, Enter answers, Esc denies); with approval on, a session
   needs a terminal.
@@ -866,7 +882,9 @@ commit messages are scanned, so a key removed long ago or an author's email beco
 them, to the current branch as the operator. It never commits sensitive, derived or protected
 files, ignored files or files with a git filter (LFS), refuses a message holding a placeholder or a
 sensitive value, runs no hook and never pushes, resets, checks out or switches branches. Each
-commit is an audit event (hash, paths). `/undo` in a session reverts files, never commits.
+commit records its hash, paths and index update status in the audit log. If the branch moved
+but the index update failed, the commit exists. Inspect `git status` and the reported commit
+before changing the index. Do not repeat the commit. `/undo` in a session reverts files, never commits.
 
 ```sh
 declass config set git.author '"Ada Lovelace <ada@example.com>"'   # else user.name/user.email from git config
@@ -1089,9 +1107,9 @@ whose API key is in your environment and offering a ChatGPT plan sign-in in the 
 models on servers it finds on this machine, or a server at an address you type (a non-loopback host
 and plain HTTP are each confirmed separately before it is contacted). Where a key is asked for,
 type `$NAME` for an environment variable (only its name is saved) or paste the key itself: Declass
-keeps a pasted key in `credentials/frontier/api_key` or `credentials/local/api_key` next to its
-config (owner-only, unreadable to sandboxed commands; `frontier.api_key_saved` and
-`local.api_key_saved` say it is used), never in `config.toml`. A server that answers 401 asks for
+writes a pasted key to an owner-only file under `credentials/<role>/<endpoint hash>/`
+next to its config. Each save gets a new slot. The configuration identifies the slot and
+never holds the key. A server that answers 401 asks for
 its key again, and a model the server serves but does not list can be typed. A review shows who
 receives what; nothing is saved before it. Choosing no cloud model makes every session local-only
 (`clearance.required = "top"`). Choosing one later on the setup screen lifts that again: its review
@@ -1099,6 +1117,21 @@ says so, and saving then takes `y` instead of Enter. Choosing no local model set
 false`. You can't skip both. A review too long for the terminal scrolls, and is saved only once all
 of it is on screen at once. `declass setup --provider … --yes` remains for scripts; it leaves
 `clearance.required` as it is.
+
+### Upgrade existing credentials and sessions
+
+Use `declass doctor` to inspect the selected providers. Credentials are scoped to their
+role and normalized endpoint, including the base path. Changing a URL can require
+selecting a credential again. Run `declass setup` if a saved key cannot be verified.
+Old `credentials/frontier/api_key` and `credentials/local/api_key` files are left in place.
+Declass does not copy them to a new endpoint. A fresh save publishes one configuration
+after validation and key staging. A warning about a pending config audit means the
+settings were saved. The next load or update retries the missing audit entries.
+
+Resume checks the recorded providers against the current configuration. A matching
+provider can use a rotated key from the same source. When an older session lacks the
+information to verify a credential, keep its history with `declass history` and start
+a new session after configuring the provider. Do not edit the saved manifest to resume.
 
 ### Local model checks
 
@@ -1115,7 +1148,7 @@ loosens privacy and needs `--confirm`.
 | `sensitivity.classify_content` | At run start, reads a sample of public data-like files (JSON, SQL, YAML, logs, notes; not source, tests or fixtures) and holds those with real personal or business data as sensitive, once per file version |
 | `sensitivity.operator_pii` | Marks names and addresses in your task and messages, which become placeholders before the frontier sees them |
 | `sensitivity.local_narrative` | At the end of a run, writes an account of what the frontier could have learned from local output to the run's `disclosure-narrative.md` (owner-only, never sent) |
-| `review.local_diff` | Reviews each file the run changed for data exfiltration, logging of secrets, removed checks and backdoors; findings are advisory and added to the finish summary. A protected rewrite with a serious finding is refused |
+| `review.local_diff` | Reviews a bounded set of changed files for data exfiltration, logging of secrets, removed checks and backdoors; findings are advisory and added to the finish summary. A protected rewrite with a serious finding is refused |
 
 **`oversight.on_injection`** (owner only; default `approve`): after a run has read a prompt injection,
 `sensitive_data` commands, protected edits, writes outside source files, commits, web tools and MCP calls need your approval as

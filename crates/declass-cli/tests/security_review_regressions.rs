@@ -84,6 +84,21 @@ fn add_second(f: &mut Fixture) -> declass_boundary::testing::Received {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn budget_regression_last_request_cannot_send_a_second_opinion() {
+    let mut f = fixture("review-last-request");
+    let received = add_second(&mut f);
+    f.cfg.frontier_requests = 2;
+    f.script(vec![
+        Step::Call("write_file", json!({"path":"client.py","content":"import requests\nrequests.get(url, verify=False)\n"})),
+        Step::Call("finish", json!({"summary":"done"})),
+    ]);
+    let end = f.run().await;
+    let review = report(&f);
+    assert!(received.bodies().is_empty(), "{end:?} {review}");
+    assert_eq!(review["frontier_unavailable"], 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn later_turn_keeps_its_review_budget() {
     let mut f = fixture("review-later-turn-budget-probe");
     let received = add_second(&mut f);
@@ -100,6 +115,22 @@ async fn later_turn_keeps_its_review_budget() {
     )
     .unwrap();
     let second = session.turn("Review the new client").await;
+    assert_eq!(session.stats().frontier_requests(), 3);
+    assert_eq!(session.stats().unanswered_requests, 0);
+    use declass_agent::transcript::{Entry, RequestCounter, Transcript};
+    let entries = Transcript::read(&f.run_dir).unwrap();
+    assert_eq!(
+        entries
+            .iter()
+            .filter(|e| matches!(e, Entry::RequestReserved))
+            .count(),
+        3
+    );
+    let mut counter = RequestCounter::default();
+    for entry in &entries {
+        counter.observe(entry);
+    }
+    assert_eq!(counter.total(), 3);
     assert_eq!(
         received.bodies().len(),
         1,
