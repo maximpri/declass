@@ -137,7 +137,7 @@ Within a session, the badge in the header shows what Declass will do with your n
   <img src="docs/assets/infographics/declass-results-light.svg" alt="Benchmark: Declass scored 89.3% on hidden tests versus 96.5% for the same model with no protection; planted secrets were found 0 times in 1,124 Declass requests and 35,809 times in 1,328 unprotected requests." width="900">
 </picture>
 
-I ran nine coding tasks, each containing planted private data (customer records, credentials, logs, proprietary pricing), three times with Declass and three times with the same cloud model and no protection. The chart shows the mean hidden-test score across 27 cases per mode, with equal weight for each case. The benchmark used the October 4 build at `b9eb511d`.
+I ran nine coding tasks, each containing planted private data (customer records, credentials, logs, proprietary pricing), three times with Declass and three times with the same cloud model and no protection. The chart shows the mean hidden-test score across 27 cases per mode, with equal weight for each case. The [October 4 benchmark](docs/evidence/benchmark-54-2026-10-04/provenance.json) predates this release.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/infographics/declass-results-by-task-dark.svg">
