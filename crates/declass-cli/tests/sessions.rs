@@ -37,8 +37,8 @@ enum Step {
     Text(&'static str),
     /// `reply` quoting the first placeholder in the request.
     EchoPlaceholder,
-    /// Never answers.
-    Hang,
+    /// Interrupt once this request is in flight and never answer it.
+    Interrupt(Arc<AtomicBool>),
     /// Answers with the step after this many milliseconds.
     Slow(u64, Box<Step>),
     /// The first step when the last user message contains the text, else
@@ -108,7 +108,12 @@ impl Transport for Frontier {
             };
         }
         let delta = match step {
-            Step::Hang => return Box::pin(futures_util::future::pending()),
+            Step::Interrupt(flag) => {
+                return Box::pin(async move {
+                    flag.store(true, Ordering::SeqCst);
+                    futures_util::future::pending().await
+                });
+            }
             Step::Slow(..) | Step::Branch(..) => unreachable!(),
             Step::Text(t) => json!({"content": t}),
             Step::Call(name, args) => json!({"tool_calls": [{"index": 0, "id": format!("c{n}"),
@@ -566,17 +571,12 @@ async fn an_interrupted_turn_leaves_the_session_open_and_it_resumes() {
             "write_file",
             json!({"path": "src/b.rs", "content": "pub fn b() {}\n"}),
         ),
-        Step::Hang,
+        Step::Interrupt(f.interrupted.clone()),
         Step::Call("reply", json!({"message": "Checked; b is there."})),
     ]);
     let mut s = f.open(ROOMY, false);
-    let flag = f.interrupted.clone();
-    let stopper = tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        flag.store(true, Ordering::SeqCst);
-    });
     assert_eq!(s.turn("Add b.").await, TurnEnd::Interrupted);
-    stopper.await.unwrap();
+    assert_eq!(f.frontier.count(), 2);
     // The next turn starts with the flag cleared, and the frontier is told.
     assert_eq!(s.turn("Is b there?").await.state(), "replied");
     let users = user_texts(&f.frontier.last());
