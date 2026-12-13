@@ -4,7 +4,7 @@
 //! owner-config path. Nothing here prints: the screen owns the terminal.
 
 use crate::config_audit_path;
-use crate::setup::{bootstrap_ports, key_present, model_score};
+use crate::setup::{key_present, model_score};
 use anyhow::Result;
 use declass_boundary::audit::settings;
 use declass_config::Config;
@@ -98,12 +98,10 @@ impl SetupBackend for Backend {
                 }
             })
             .collect();
-        let servers = self
-            .runtime
-            .block_on(backends::discover_loopback(
-                &bootstrap_ports(),
-                Duration::from_millis(1500),
-            ))
+        let discovery = self.runtime.block_on(crate::setup::discover_servers());
+        let idle = crate::setup::idle_hints(&discovery.idle);
+        let servers = discovery
+            .servers
             .into_iter()
             .map(|s| LocalServer {
                 base_url: s.base_url,
@@ -125,6 +123,7 @@ impl SetupBackend for Backend {
             servers,
             config_path: shown(&cfg.owner_path),
             warnings,
+            idle,
             owner_requires_top: owner_requires_top(&cfg),
         }
     }

@@ -1493,18 +1493,16 @@ pub(crate) fn workspace_settings(ws: &Path, emb: &Embedding) -> declass_tui::wor
     });
     let on = handle.clone();
     let detect = std::sync::Arc::new(move || {
-        on.block_on(declass_provider::backends::discover_loopback(
-            &setup::bootstrap_ports(),
-            Duration::from_millis(1500),
-        ))
-        .into_iter()
-        .map(|s| declass_tui::LocalServer {
-            backend: s.backend.unwrap_or("OpenAI-compatible server").into(),
-            base_url: s.base_url,
-            models: s.models,
-            needs_key: s.needs_key,
-        })
-        .collect()
+        on.block_on(setup::discover_servers())
+            .servers
+            .into_iter()
+            .map(|s| declass_tui::LocalServer {
+                backend: s.backend.unwrap_or("OpenAI-compatible server").into(),
+                base_url: s.base_url,
+                models: s.models,
+                needs_key: s.needs_key,
+            })
+            .collect()
     });
     let (on, at, with) = (handle, ws.to_path_buf(), emb.clone());
     let cache_probe = std::sync::Arc::new(move || on.block_on(settings_cache_probe(&at, &with)));

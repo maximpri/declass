@@ -139,6 +139,69 @@ pub const PRESETS: &[Preset] = &[
         context: "depends on the model behind the proxy",
         example_model: "the configured model alias",
     },
+    Preset {
+        name: "sglang",
+        label: "SGLang",
+        port: 30000,
+        base_path: "/v1",
+        models: "GET /v1/models",
+        context: "GET /v1/models: max_model_len",
+        example_model: "Qwen/Qwen3-Coder-30B-A3B-Instruct",
+    },
+    Preset {
+        name: "lmdeploy",
+        label: "LMDeploy",
+        port: 23333,
+        base_path: "/v1",
+        models: "GET /v1/models",
+        context: "the --session-len the server was started with",
+        example_model: "the served model name",
+    },
+    Preset {
+        name: "docker",
+        label: "Docker Model Runner",
+        port: 12434,
+        base_path: "/engines/v1",
+        models: "GET /engines/v1/models (enable host-side TCP in Docker Desktop)",
+        context: "`docker model inspect <model>`",
+        example_model: "ai/qwen3-coder",
+    },
+    Preset {
+        name: "lemonade",
+        label: "Lemonade",
+        port: 13305,
+        base_path: "/v1",
+        models: "GET /v1/models",
+        context: "GET /v1/health: all_models_loaded[].max_context_window",
+        example_model: "the model name shown by Lemonade",
+    },
+    Preset {
+        name: "exo",
+        label: "exo",
+        port: 52415,
+        base_path: "/v1",
+        models: "GET /v1/models",
+        context: "check the model's context in exo",
+        example_model: "the model id shown by exo",
+    },
+    Preset {
+        name: "mlxserve",
+        label: "mlx-serve",
+        port: 11234,
+        base_path: "/v1",
+        models: "GET /v1/models",
+        context: "check the model's context in mlx-serve",
+        example_model: "the loaded model id",
+    },
+    Preset {
+        name: "tabbyapi",
+        label: "TabbyAPI",
+        port: 5000,
+        base_path: "/v1",
+        models: "GET /v1/models",
+        context: "the max_seq_len the model was loaded with",
+        example_model: "the loaded model's folder name",
+    },
 ];
 
 /// A known frontier provider: endpoint, a default model, the key variable and
@@ -313,7 +376,8 @@ pub fn preset(name: &str) -> Option<&'static Preset> {
     PRESETS.iter().find(|p| p.name.eq_ignore_ascii_case(name))
 }
 
-/// The distinct preset ports, in preset order.
+/// The distinct preset ports, in preset order, then the other ports
+/// runtimes default to.
 pub fn loopback_ports() -> Vec<u16> {
     let mut ports = Vec::new();
     for p in PRESETS {
@@ -321,9 +385,33 @@ pub fn loopback_ports() -> Vec<u16> {
             ports.push(p.port);
         }
     }
-    // Jan CLI serves on 6767; Jan Desktop commonly uses 1337.
-    ports.push(6767);
+    // Jan CLI serves on 6767 (Jan Desktop on 1337); llama-server builds since
+    // 2026-10 default to 9931 (8080 before); a bare `strata serve` to 8095.
+    ports.extend([6767, 9931, 8095]);
     ports
+}
+
+/// The API base paths to try on `port`: those of the presets that use it,
+/// else `/v1`.
+fn base_paths(port: u16) -> Vec<&'static str> {
+    let mut paths: Vec<&'static str> = Vec::new();
+    for p in PRESETS.iter().filter(|p| p.port == port) {
+        if !paths.contains(&p.base_path) {
+            paths.push(p.base_path);
+        }
+    }
+    if paths.is_empty() {
+        paths.push("/v1");
+    }
+    paths
+}
+
+/// The API base path of the runtime named `label` (a preset's label), else `/v1`.
+fn runtime_base_path(label: &str) -> &'static str {
+    PRESETS
+        .iter()
+        .find(|p| p.label == label)
+        .map_or("/v1", |p| p.base_path)
 }
 
 /// A server that answered on a loopback port.
@@ -390,10 +478,12 @@ async fn get_json_with(
     if !status.is_success() {
         return Err(format!("HTTP {}", status.as_u16()));
     }
-    if resp
-        .content_length()
-        .is_some_and(|n| n > MAX_LISTING_BYTES as u64)
-    {
+    let body = read_body(&mut resp, MAX_LISTING_BYTES).await?;
+    serde_json::from_slice(&body).map_err(|_| "reply is not JSON".to_owned())
+}
+
+async fn read_body(resp: &mut reqwest::Response, limit: usize) -> Result<Vec<u8>, String> {
+    if resp.content_length().is_some_and(|n| n > limit as u64) {
         return Err("model listing exceeds size limit".into());
     }
     let mut body = Vec::new();
@@ -402,12 +492,63 @@ async fn get_json_with(
         .await
         .map_err(|_| "model listing read failed")?
     {
-        if body.len().saturating_add(chunk.len()) > MAX_LISTING_BYTES {
+        if body.len().saturating_add(chunk.len()) > limit {
             return Err("model listing exceeds size limit".into());
         }
         body.extend_from_slice(&chunk);
     }
-    serde_json::from_slice(&body).map_err(|_| "reply is not JSON".to_owned())
+    Ok(body)
+}
+
+/// What a discovery probe of `<base_url>/models` found.
+enum Probe {
+    Listing(Value),
+    /// HTTP 401 or 403; `json`: with a JSON body, as OpenAI-compatible
+    /// servers refuse. Other services answer 403 too (macOS's AirPlay
+    /// receiver on port 5000), with no JSON.
+    Refused {
+        json: bool,
+    },
+    Nothing,
+}
+
+async fn probe_listing(
+    endpoint: &ApprovedEndpoint,
+    bearer: Option<&str>,
+    timeout: Duration,
+) -> Probe {
+    let Some(client) = client(endpoint, timeout) else {
+        return Probe::Nothing;
+    };
+    let url = format!("{}/models", endpoint.as_str().trim_end_matches('/'));
+    let Ok(mut rb) = client.get(&url) else {
+        return Probe::Nothing;
+    };
+    for (k, v) in bearer
+        .map(|k| crate::Dialect::Chat.auth_headers(k))
+        .unwrap_or_default()
+    {
+        rb = rb.header(&k, &v);
+    }
+    let Ok(mut resp) = rb.send().await else {
+        return Probe::Nothing;
+    };
+    let status = resp.status().as_u16();
+    match status {
+        200..=299 => match read_body(&mut resp, MAX_LISTING_BYTES).await {
+            Ok(body) => serde_json::from_slice(&body).map_or(Probe::Nothing, Probe::Listing),
+            Err(_) => Probe::Nothing,
+        },
+        401 | 403 => {
+            let json = read_body(&mut resp, 64 * 1024)
+                .await
+                .ok()
+                .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                .is_some_and(|v| v.is_object());
+            Probe::Refused { json }
+        }
+        _ => Probe::Nothing,
+    }
 }
 
 /// Model ids in an OpenAI-style `/models` listing.
@@ -614,44 +755,147 @@ pub fn discovery_key_env(base_url: &str) -> Option<&'static str> {
     }
 }
 
+/// What discovery found.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct Discovery {
+    pub servers: Vec<Server>,
+    /// Runtimes whose processes run but that serve on no loopback port (an
+    /// LM Studio with its server off), by label.
+    pub idle: Vec<&'static str>,
+}
+
 /// Probes `127.0.0.1` on each of `ports` (short timeouts) and returns the
 /// servers that list models, and those that refuse to without an API key
 /// ([`Server::needs_key`]). Nothing but loopback is ever contacted.
 pub async fn discover_loopback(ports: &[u16], timeout: Duration) -> Vec<Server> {
-    let probes = ports.iter().map(|port| async move {
-        let base_url = format!("http://127.0.0.1:{port}/v1");
-        let api_key_env = discovery_key_env(&base_url);
+    discover(ports, None, timeout).await.servers
+}
+
+/// [`discover_loopback`] on `ports`, and on the ports the runtimes running
+/// here listen on ([`crate::runtimes::scan`]): a server started with
+/// `--port` is found, and named after its process.
+pub async fn discover_local(ports: &[u16], timeout: Duration) -> Discovery {
+    let scan = crate::runtimes::scan().await;
+    discover(ports, scan.as_ref(), timeout).await
+}
+
+/// One address to probe, and the runtime known to listen there.
+struct Target {
+    base_url: String,
+    runtime: Option<&'static str>,
+}
+
+async fn discover(
+    ports: &[u16],
+    scan: Option<&crate::runtimes::Scan>,
+    timeout: Duration,
+) -> Discovery {
+    let running = scan.map_or(&[][..], |s| s.running.as_slice());
+    let mut targets: Vec<Target> = Vec::new();
+    for r in running {
+        for port in &r.ports {
+            targets.push(Target {
+                base_url: format!("http://127.0.0.1:{port}{}", runtime_base_path(r.label)),
+                runtime: Some(r.label),
+            });
+        }
+    }
+    let owned: Vec<u16> = running
+        .iter()
+        .flat_map(|r| r.ports.iter().copied())
+        .collect();
+    for &port in ports.iter().filter(|p| !owned.contains(p)) {
+        for path in base_paths(port) {
+            targets.push(Target {
+                base_url: format!("http://127.0.0.1:{port}{path}"),
+                runtime: None,
+            });
+        }
+    }
+    let probes = targets.iter().map(|t| async move {
+        let api_key_env = discovery_key_env(&t.base_url);
         let key = api_key_env
             .and_then(|name| std::env::var(name).ok())
             .filter(|s| !s.is_empty());
         let endpoint = ApprovedEndpoint::new(
-            &base_url,
+            &t.base_url,
             &crate::Role::Local {
                 allowlist: Vec::new(),
                 allow_plaintext: false,
             },
         )
         .ok()?;
-        let (listing, needs_key) = match list_models(&endpoint, key.as_deref(), timeout).await {
-            Ok(listing) => (listing, false),
-            // A server that wants a key is still a server: setup asks for it.
-            Err(e) if e == "HTTP 401" || e == "HTTP 403" => (Value::Null, true),
-            Err(_) => return None,
+        let (listing, needs_key) = match probe_listing(&endpoint, key.as_deref(), timeout).await {
+            Probe::Listing(listing) => (listing, false),
+            // A server that wants a key is still a server: setup asks for
+            // it. A refusal counts when it is an API's (JSON) or comes from
+            // a runtime's own port.
+            Probe::Refused { json } if json || t.runtime.is_some() => (Value::Null, true),
+            _ => return None,
         };
-        let backend = identify(&endpoint, &listing, key.as_deref(), timeout).await;
+        let backend = match t.runtime {
+            Some(label) => Some(label),
+            None => identify(&endpoint, &listing, key.as_deref(), timeout).await,
+        };
         Some(Server {
             models: agent_model_ids(&listing),
-            base_url,
+            base_url: t.base_url.clone(),
             backend,
             api_key_env: key.map(|_| api_key_env.unwrap()),
             needs_key,
         })
     });
-    futures_util::future::join_all(probes)
+    let mut servers: Vec<Server> = Vec::new();
+    for s in futures_util::future::join_all(probes)
         .await
         .into_iter()
         .flatten()
-        .collect()
+    {
+        // One server per port, whichever of its paths answered first.
+        let port = |url: &str| {
+            url.split(':')
+                .nth(2)
+                .and_then(|r| r.split('/').next())
+                .map(str::to_owned)
+        };
+        if servers
+            .iter()
+            .any(|o| port(&o.base_url) == port(&s.base_url))
+        {
+            continue;
+        }
+        // A runtime answering the same models on two of its ports (a helper
+        // process's own): one row, on the runtime's usual port if it is one.
+        let twin = servers.iter().position(|o| {
+            s.backend.is_some()
+                && o.backend == s.backend
+                && !s.models.is_empty()
+                && o.models == s.models
+        });
+        match twin {
+            Some(i) => {
+                let usual = |url: &str| {
+                    PRESETS.iter().any(|p| {
+                        Some(p.label) == s.backend && port(url) == Some(p.port.to_string())
+                    })
+                };
+                if usual(&s.base_url) && !usual(&servers[i].base_url) {
+                    servers[i] = s;
+                }
+            }
+            None => servers.push(s),
+        }
+    }
+    let mut idle = Vec::new();
+    if scan.is_some_and(|s| s.ports_known) {
+        for r in running {
+            let serving = servers.iter().any(|s| s.backend == Some(r.label));
+            if !serving && !idle.contains(&r.label) {
+                idle.push(r.label);
+            }
+        }
+    }
+    Discovery { servers, idle }
 }
 
 /// What bootstrap may do with the discovered servers.
@@ -758,7 +1002,10 @@ mod tests {
         );
         assert_eq!(
             loopback_ports(),
-            vec![11434, 1234, 8080, 8000, 1337, 4891, 5001, 4000, 6767]
+            vec![
+                11434, 1234, 8080, 8000, 1337, 4891, 5001, 4000, 30000, 23333, 12434, 13305, 52415,
+                11234, 5000, 6767, 9931, 8095
+            ]
         );
     }
 
@@ -917,10 +1164,80 @@ mod tests {
         let guarded = MockServer::start(&[("GET /v1/models", 401, r#"{"error":"no key"}"#)]);
         let forbidden = MockServer::start(&[("GET /v1/models", 403, "{}")]);
         let broken = MockServer::start(&[("GET /v1/models", 500, "{}")]);
-        let found = discover_loopback(&[guarded.port, forbidden.port, broken.port], T).await;
+        // Not an API: a 403 with no JSON (macOS's AirPlay receiver on 5000).
+        let airplay = MockServer::start(&[("GET /v1/models", 403, "")]);
+        let found = discover_loopback(
+            &[guarded.port, forbidden.port, broken.port, airplay.port],
+            T,
+        )
+        .await;
         assert_eq!(found.len(), 2, "{found:?}");
         assert!(found.iter().all(|s| s.needs_key && s.models.is_empty()));
         // A guarded server offers nothing to pick until it has a key.
         assert_eq!(pick(&found, None), Pick::Nothing);
+    }
+
+    #[test]
+    fn each_port_is_tried_at_its_presets_api_path() {
+        assert_eq!(base_paths(12434), ["/engines/v1"]);
+        assert_eq!(base_paths(8080), ["/v1"]);
+        assert_eq!(base_paths(9931), ["/v1"]);
+        assert_eq!(runtime_base_path("Docker Model Runner"), "/engines/v1");
+        assert_eq!(runtime_base_path("Strata"), "/v1");
+    }
+
+    #[tokio::test]
+    async fn a_running_runtime_is_found_on_the_port_it_listens_on() {
+        // An Ollama on a port of its own choosing, which no default lists.
+        let moved =
+            MockServer::start(&[("GET /v1/models", 200, r#"{"data":[{"id":"qwen3:8b"}]}"#)]);
+        // A llama-server with --api-key whose 401 carries no JSON: it is a
+        // runtime's own port, so it still counts as needing a key.
+        let keyed = MockServer::start(&[("GET /v1/models", 401, "")]);
+        let scan = crate::runtimes::Scan {
+            running: vec![
+                crate::runtimes::Running {
+                    label: "Ollama",
+                    ports: vec![moved.port],
+                },
+                crate::runtimes::Running {
+                    label: "llama.cpp server",
+                    ports: vec![keyed.port],
+                },
+                // Running, listening nowhere: its server is off.
+                crate::runtimes::Running {
+                    label: "LM Studio",
+                    ports: Vec::new(),
+                },
+            ],
+            ports_known: true,
+        };
+        let found = discover(&[], Some(&scan), T).await;
+        assert_eq!(found.servers.len(), 2, "{found:?}");
+        assert_eq!(found.servers[0].backend, Some("Ollama"));
+        assert_eq!(found.servers[0].models, ["qwen3:8b"]);
+        assert_eq!(
+            found.servers[0].base_url,
+            format!("http://127.0.0.1:{}/v1", moved.port)
+        );
+        assert_eq!(found.servers[1].backend, Some("llama.cpp server"));
+        assert!(found.servers[1].needs_key);
+        assert_eq!(found.idle, ["LM Studio"]);
+        // The same models on a second port of the same runtime: one row.
+        let twin = MockServer::start(&[("GET /v1/models", 200, r#"{"data":[{"id":"qwen3:8b"}]}"#)]);
+        let both = crate::runtimes::Scan {
+            running: vec![crate::runtimes::Running {
+                label: "Ollama",
+                ports: vec![moved.port, twin.port],
+            }],
+            ports_known: true,
+        };
+        assert_eq!(discover(&[], Some(&both), T).await.servers.len(), 1);
+        // Where the ports could not be read, nothing is said to be idle.
+        let unknown = crate::runtimes::Scan {
+            ports_known: false,
+            ..scan
+        };
+        assert!(discover(&[], Some(&unknown), T).await.idle.is_empty());
     }
 }
