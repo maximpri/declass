@@ -1260,7 +1260,11 @@ async fn local(c: &Config, online: bool) -> Vec<Check> {
                     "{} at {} ({})",
                     s.backend.unwrap_or("OpenAI-compatible server"),
                     s.base_url,
-                    s.models.join(", ")
+                    if s.needs_key {
+                        "needs an API key".to_owned()
+                    } else {
+                        s.models.join(", ")
+                    }
                 )
             })
             .collect();

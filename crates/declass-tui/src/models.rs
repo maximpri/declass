@@ -21,6 +21,8 @@ pub struct LocalServer {
     /// The identified backend, or a generic description.
     pub backend: String,
     pub models: Vec<String>,
+    /// It refuses to list models without an API key.
+    pub needs_key: bool,
 }
 
 /// The result of the cache-reuse probe (two identical requests).
@@ -183,7 +185,12 @@ llama.cpp, vLLM, oMLX or mlx_lm.server, then l again",
                     format!("{} at {}", s.backend, s.base_url),
                     Style::new().add_modifier(Modifier::BOLD),
                 ));
-                if s.models.is_empty() {
+                if s.needs_key {
+                    lines.push(Line::styled(
+                        "  needs an API key: give it one with `declass setup`",
+                        Style::new().fg(Color::DarkGray),
+                    ));
+                } else if s.models.is_empty() {
                     lines.push(Line::styled(
                         "  lists no models",
                         Style::new().fg(Color::DarkGray),

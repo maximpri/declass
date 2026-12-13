@@ -66,6 +66,9 @@ pub struct LocalServer {
     pub models: Vec<String>,
     /// The variable its key is read from, when the backend uses one.
     pub api_key_env: Option<String>,
+    /// It refused to list its models without an API key (HTTP 401 or 403):
+    /// choosing it asks for one.
+    pub needs_key: bool,
 }
 
 /// What setup found, before the operator chooses anything.
@@ -305,7 +308,14 @@ enum CloudRow {
 /// One row of the local list.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum LocalRow {
-    Model { server: usize, model: String },
+    Model {
+        server: usize,
+        model: String,
+    },
+    /// A server found that lists its models only with a key.
+    Locked {
+        server: usize,
+    },
     Other,
     Skip,
 }
@@ -338,6 +348,10 @@ pub struct Wizard {
     /// The local server being set up (model filled in last).
     local_draft: LocalChoice,
     url_info: Option<UrlInfo>,
+    /// Why the key is asked for: what the server answered (`HTTP 401`; empty
+    /// when discovery found it refusing), and whether a key was tried.
+    key_refusal: String,
+    key_rejected: bool,
     input: String,
     plan: Plan,
     /// Whether each side was decided (chosen or skipped).
@@ -376,6 +390,8 @@ impl Wizard {
             saving: None,
             local_draft: LocalChoice::default(),
             url_info: None,
+            key_refusal: String::new(),
+            key_rejected: false,
             input: String::new(),
             plan: Plan::default(),
             cloud_decided: false,
@@ -429,14 +445,11 @@ impl Wizard {
                     self.go(Step::CloudKey);
                 }
                 Err(e) if unauthorized(&e) => {
-                    self.message = Some((
-                        Tone::Problem,
-                        format!(
-                            "The server needs an API key ({e}). Paste it, or type $VARIABLE for one in your environment."
-                        ),
-                    ));
-                    self.input.clear();
-                    self.go(Step::KeyEnv);
+                    // The key screen itself says what the server answered.
+                    self.key_rejected = self.local_draft.key.is_some();
+                    self.key_refusal = e;
+                    self.local_draft.key = None;
+                    self.ask_key_env();
                 }
                 Ok(_) | Err(_) if self.step == Step::CloudModel => {
                     // The provider listed nothing usable: its preset's model.
@@ -461,12 +474,23 @@ impl Wizard {
                     }
                 }
                 Ok(_) => {
+                    // It answers but lists nothing: a model it serves can
+                    // still be typed ("Type a model name…" is the only row).
                     self.message = Some((
                         Tone::Problem,
-                        "That server lists no models. Load one (for example `ollama pull qwen3:8b`), then try again."
+                        "That server lists no models. Type the name of one it serves, or load one (for example `ollama pull qwen3:8b`) and choose the server again."
                             .into(),
                     ));
-                    self.go(Step::Local);
+                    self.models = Some(Vec::new());
+                }
+                Err(e) if self.typed_server() => {
+                    // Back at the address, as typed, to correct it.
+                    self.message = Some((
+                        Tone::Problem,
+                        format!("Could not reach {}: {e}", self.local_draft.base_url),
+                    ));
+                    self.input = self.local_draft.base_url.clone();
+                    self.go(Step::LocalUrl);
                 }
                 Err(e) => {
                     self.message = Some((Tone::Problem, format!("Could not reach it: {e}")));
@@ -558,6 +582,15 @@ impl Wizard {
         self.go(Step::Saving);
     }
 
+    /// The local server being set up was typed, not found by the scan.
+    fn typed_server(&self) -> bool {
+        self.found.as_ref().is_none_or(|f| {
+            !f.servers
+                .iter()
+                .any(|s| s.base_url == self.local_draft.base_url)
+        })
+    }
+
     fn chosen_provider(&self) -> Option<&CloudProvider> {
         Some(&self.found.as_ref()?.providers[self.provider?])
     }
@@ -586,6 +619,9 @@ impl Wizard {
                         server,
                         model: model.clone(),
                     });
+                }
+                if s.needs_key {
+                    out.push(LocalRow::Locked { server });
                 }
             }
         }
@@ -751,11 +787,25 @@ impl Wizard {
                                 server,
                                 model: c.model.clone(),
                             })
+                            .or_else(|| at(LocalRow::Locked { server }))
                         })
                         .or_else(|| at(LocalRow::Other)),
                 }
             }
-            (Step::Local, _) => self.local_rows().iter().position(|r| *r == LocalRow::Other),
+            (Step::Local, from) => {
+                let rows = self.local_rows();
+                let locked = (from == Step::KeyEnv)
+                    .then(|| {
+                        self.found
+                            .as_ref()?
+                            .servers
+                            .iter()
+                            .position(|s| s.needs_key && s.base_url == self.local_draft.base_url)
+                    })
+                    .flatten()
+                    .and_then(|server| rows.iter().position(|r| *r == LocalRow::Locked { server }));
+                locked.or_else(|| rows.iter().position(|r| *r == LocalRow::Other))
+            }
             _ => None,
         }
         .unwrap_or(0);
@@ -841,6 +891,16 @@ impl Wizard {
                     self.local_decided = true;
                     self.go(Step::Review);
                 }
+                Some(LocalRow::Locked { server }) => {
+                    let s = &self.found.as_ref().expect("rows need a scan").servers[server];
+                    self.local_draft = LocalChoice {
+                        base_url: s.base_url.clone(),
+                        ..LocalChoice::default()
+                    };
+                    self.key_refusal.clear();
+                    self.key_rejected = false;
+                    self.ask_key_env();
+                }
                 Some(LocalRow::Other) => {
                     self.input.clear();
                     self.go(Step::LocalUrl);
@@ -874,7 +934,7 @@ impl Wizard {
                         let loopback = info.loopback;
                         self.url_info = Some(info);
                         if loopback {
-                            self.ask_key_env();
+                            self.list_local_models();
                         } else {
                             self.go(Step::AllowHost);
                         }
@@ -888,12 +948,12 @@ impl Wizard {
                 if info.plaintext {
                     self.go(Step::Plaintext);
                 } else {
-                    self.ask_key_env();
+                    self.list_local_models();
                 }
             }
             Step::Plaintext => {
                 self.local_draft.plaintext = true;
-                self.ask_key_env();
+                self.list_local_models();
             }
             Step::ModelName => {
                 let model = self.input.trim().to_owned();
@@ -906,10 +966,19 @@ impl Wizard {
                 self.local_decided = true;
                 self.go(Step::Review);
             }
+            // Asked only once the server refused to answer without a key, so
+            // there is no "none".
             Step::KeyEnv => match parse_key(&self.input) {
-                Ok(key) => {
-                    self.local_draft.key = key;
+                Ok(Some(key)) => {
+                    self.local_draft.key = Some(key);
                     self.list_local_models();
+                }
+                Ok(None) => {
+                    self.message = Some((
+                        Tone::Problem,
+                        "This server answers only with a key. Paste it, type $VARIABLE, or press Esc to choose another server."
+                            .into(),
+                    ))
                 }
                 Err(e) => self.message = Some((Tone::Problem, e)),
             },
@@ -942,9 +1011,20 @@ impl Wizard {
         }
     }
 
+    /// Asks for the local server's key, once it refused to answer without
+    /// one ([`Self::key_refusal`]).
     fn ask_key_env(&mut self) {
         self.input.clear();
         self.go(Step::KeyEnv);
+    }
+
+    /// Typing steps show their message under the field, where the eye is;
+    /// lists show it at the bottom, under the choices.
+    fn message_inline(&self) -> bool {
+        matches!(
+            self.step,
+            Step::LocalUrl | Step::KeyEnv | Step::CloudKey | Step::ModelName
+        )
     }
 
     fn spinner(&self) -> &'static str {
@@ -987,6 +1067,18 @@ impl Wizard {
             }
             None => Vec::new(),
         };
+        let inline = if self.message_inline() && !message_lines.is_empty() {
+            std::iter::once(Line::default())
+                .chain(message_lines)
+                .collect()
+        } else {
+            message_lines
+        };
+        let (inline, message_lines) = if self.message_inline() {
+            (inline, Vec::new())
+        } else {
+            (Vec::new(), inline)
+        };
         let [steps, _, body, message, footer] = Layout::vertical([
             Constraint::Length(1),
             Constraint::Length(1),
@@ -998,7 +1090,11 @@ impl Wizard {
         f.render_widget(Paragraph::new(self.steps_line()), steps);
         // Folded to the width here, so that lists know the rows they take.
         f.render_widget(
-            Paragraph::new(self.body(usize::from(body.width), usize::from(body.height))),
+            Paragraph::new({
+                let mut lines = self.body(usize::from(body.width), usize::from(body.height));
+                lines.extend(inline);
+                lines
+            }),
             body,
         );
         f.render_widget(Paragraph::new(message_lines), message);
@@ -1050,9 +1146,8 @@ impl Wizard {
             Step::CloudModel | Step::LocalModel => "↑↓ move · Enter choose · Esc back · q quit",
             Step::SignIn => "Esc cancel · q quit",
             Step::LocalUrl | Step::ModelName => "type or paste · Enter continue · Esc back",
-            Step::KeyEnv | Step::CloudKey => {
-                "paste the key, or $VARIABLE · Enter continue · Esc back"
-            }
+            Step::CloudKey => "paste the key, or $VARIABLE · Enter continue · Esc back",
+            Step::KeyEnv => "paste the key, or $VARIABLE · Enter continue · Esc another server",
             Step::AllowHost | Step::Plaintext => "y allow · n don't · Esc back",
             // Drawn after the review, so it knows whether any of it is hidden.
             Step::Review if self.review_view.get().0 => {
@@ -1318,7 +1413,11 @@ impl Wizard {
                 match &self.found {
                     None => l.push(Line::styled(format!("{} Looking…", self.spinner()), dim)),
                     Some(found) => {
-                        if found.servers.iter().all(|s| s.models.is_empty()) {
+                        if found
+                            .servers
+                            .iter()
+                            .all(|s| s.models.is_empty() && !s.needs_key)
+                        {
                             l.push(Line::styled(
                                 "No local model server found on this machine. Install Ollama (https://ollama.com),",
                                 Style::new().fg(Color::Yellow),
@@ -1336,6 +1435,15 @@ impl Wizard {
                                     let s = &found.servers[server];
                                     let note = format!("{} · {}", s.backend, s.base_url);
                                     rows.push(self.row(i, "✓", &model, &note));
+                                }
+                                LocalRow::Locked { server } => {
+                                    let s = &found.servers[server];
+                                    rows.push(self.row(
+                                        i,
+                                        " ",
+                                        &format!("{} · {}", s.backend, s.base_url),
+                                        "needs an API key to list its models",
+                                    ));
                                 }
                                 LocalRow::Other => rows.push(self.row(
                                     i,
@@ -1389,9 +1497,26 @@ impl Wizard {
                 ));
             }
             Step::KeyEnv => {
-                l.push(Line::styled("Does it need an API key?", bold));
+                let url = &self.local_draft.base_url;
                 l.push(Line::styled(
-                    "Paste the key itself, or type $VARIABLE for one in your environment. Enter for none.",
+                    if self.key_rejected {
+                        format!("{url} refused that key")
+                    } else {
+                        format!("{url} needs an API key")
+                    },
+                    bold,
+                ));
+                let why = match (self.key_rejected, self.key_refusal.as_str()) {
+                    (true, e) => {
+                        format!("It answered {e}. Check the key the server was started with.")
+                    }
+                    (false, "") => "It lists its models only with a key.".to_owned(),
+                    (false, e) => format!("It answered {e} without one."),
+                };
+                l.push(Line::styled(
+                    format!(
+                        "{why} Paste the key itself, or type $VARIABLE for one in your environment."
+                    ),
                     dim,
                 ));
                 l.push(Line::styled(
@@ -1668,6 +1793,8 @@ mod tests {
         top: Mutex<bool>,
         /// Long provider and model names (a review that needs room).
         long: Mutex<bool>,
+        /// The scan also finds a server that needs a key (`local-key-1`).
+        locked: Mutex<bool>,
     }
 
     const LONG_LABEL: &str = "Anthropic (Messages API through a provider with a long name)";
@@ -1703,12 +1830,21 @@ mod tests {
                         ..provider("chatgpt", "ChatGPT plan", "", false)
                     },
                 ],
-                servers: vec![LocalServer {
+                servers: std::iter::once(LocalServer {
                     base_url: "http://127.0.0.1:11434/v1".into(),
                     backend: "Ollama".into(),
                     models: vec!["qwen3:8b".into()],
                     api_key_env: None,
-                }],
+                    needs_key: false,
+                })
+                .chain(self.locked.lock().unwrap().then(|| LocalServer {
+                    base_url: "http://127.0.0.1:1234/needs-key/v1".into(),
+                    backend: "LM Studio".into(),
+                    models: Vec::new(),
+                    api_key_env: None,
+                    needs_key: true,
+                }))
+                .collect(),
                 config_path: "/home/owner/.config/declass/config.toml".into(),
                 warnings: Vec::new(),
                 owner_requires_top: *self.top.lock().unwrap(),
@@ -1745,8 +1881,16 @@ mod tests {
             if choice.allow_host.is_none() && !choice.base_url.contains("127.0.0.1") {
                 return Err("not allowed".into());
             }
-            if choice.base_url.contains("needs-key") && choice.key.is_none() {
-                return Err("HTTP 401".into());
+            if choice.base_url.contains("needs-key")
+                && choice.key != Some(KeySource::Pasted(Secret::new("local-key-1")))
+            {
+                return Err("HTTP 403".into());
+            }
+            if choice.base_url.contains("unreachable") {
+                return Err("connection refused".into());
+            }
+            if choice.base_url.contains("empty") {
+                return Ok(Vec::new());
             }
             if *self.long.lock().unwrap() {
                 return Ok(vec![LONG_LOCAL.into()]);
@@ -1906,9 +2050,25 @@ mod tests {
         press(&mut w, KeyCode::Enter);
         typed(&mut w, "http://127.0.0.1:9000/needs-key/v1");
         press(&mut w, KeyCode::Enter);
-        // No key: the server answers 401 and the key is asked for.
+        // Tried without a key first: only its refusal asks for one, and
+        // says what it answered. There is no "none" to choose.
+        let s = screen(&w);
+        assert!(s.contains("needs-key/v1 needs an API key"), "{s}");
+        assert!(s.contains("answered HTTP 403 without one"), "{s}");
+        assert!(!s.contains("Enter for none"), "{s}");
         press(&mut w, KeyCode::Enter);
-        assert!(screen(&w).contains("needs an API key"), "{}", screen(&w));
+        assert_eq!(w.step, Step::KeyEnv);
+        assert!(
+            screen(&w).contains("answers only with a key"),
+            "{}",
+            screen(&w)
+        );
+        // A wrong key: refused, and asked again.
+        typed(&mut w, "local-key-0");
+        press(&mut w, KeyCode::Enter);
+        let s = screen(&w);
+        assert!(s.contains("refused that key"), "{s}");
+        assert!(!s.contains("local-key-0"), "{s}");
         typed(&mut w, "local-key-1");
         press(&mut w, KeyCode::Enter);
         press(&mut w, KeyCode::Enter);
@@ -1930,7 +2090,6 @@ mod tests {
         press(&mut w, KeyCode::Down);
         press(&mut w, KeyCode::Enter);
         typed(&mut w, "http://127.0.0.1:9000/v1");
-        press(&mut w, KeyCode::Enter);
         press(&mut w, KeyCode::Enter);
         assert!(screen(&w).contains("Type a model name"), "{}", screen(&w));
         press(&mut w, KeyCode::Down);
@@ -1995,7 +2154,6 @@ mod tests {
         press(&mut w, KeyCode::Char('y'));
         assert!(screen(&w).contains("Allow plain HTTP?"));
         press(&mut w, KeyCode::Char('y'));
-        press(&mut w, KeyCode::Enter);
         press(&mut w, KeyCode::Enter);
         let review = screen(&w);
         assert!(review.contains("every session is local-only"), "{review}");
@@ -2253,5 +2411,73 @@ mod tests {
         press(&mut w, KeyCode::Char('n'));
         assert!(screen(&w).contains("Not allowed"));
         assert!(screen(&w).contains("Which local model"));
+    }
+
+    #[test]
+    fn a_found_server_that_needs_a_key_is_listed_and_asks_for_it() {
+        let fake = Arc::new(Fake::default());
+        *fake.locked.lock().unwrap() = true;
+        let mut w = Wizard::new(fake.clone());
+        settle(&mut w);
+        for _ in 0..3 {
+            press(&mut w, KeyCode::Enter);
+        }
+        let s = screen(&w);
+        assert!(
+            s.contains("LM Studio · http://127.0.0.1:1234/needs-key/v1"),
+            "{s}"
+        );
+        assert!(s.contains("needs an API key"), "{s}");
+        press(&mut w, KeyCode::Down);
+        press(&mut w, KeyCode::Enter);
+        let s = screen(&w);
+        assert!(s.contains("needs-key/v1 needs an API key"), "{s}");
+        assert!(s.contains("lists its models only with a key"), "{s}");
+        // Esc returns to it, not to the top of the list.
+        press(&mut w, KeyCode::Esc);
+        assert_eq!(w.cursor, 1);
+        press(&mut w, KeyCode::Enter);
+        typed(&mut w, "local-key-1");
+        press(&mut w, KeyCode::Enter);
+        assert!(screen(&w).contains("remote-27b"), "{}", screen(&w));
+        press(&mut w, KeyCode::Enter);
+        assert!(screen(&w).contains("Ready to save"), "{}", screen(&w));
+        press(&mut w, KeyCode::Esc);
+        assert_eq!(w.cursor, 1, "back on the server chosen");
+    }
+
+    #[test]
+    fn an_address_that_does_not_answer_comes_back_to_be_corrected() {
+        let (mut w, _) = wizard();
+        for _ in 0..3 {
+            press(&mut w, KeyCode::Enter);
+        }
+        press(&mut w, KeyCode::Down);
+        press(&mut w, KeyCode::Enter);
+        typed(&mut w, "http://127.0.0.1:9/unreachable/v1");
+        press(&mut w, KeyCode::Enter);
+        assert_eq!(w.step, Step::LocalUrl);
+        assert_eq!(w.input, "http://127.0.0.1:9/unreachable/v1");
+        let s = screen(&w);
+        assert!(s.contains("connection refused"), "{s}");
+        // The message is drawn under the field, not at the bottom.
+        let rows: Vec<&str> = s.lines().collect();
+        let field = rows.iter().position(|r| r.contains("› http")).unwrap();
+        let said = rows
+            .iter()
+            .position(|r| r.contains("connection refused"))
+            .unwrap();
+        assert!(said > field && said - field <= 3, "{s}");
+        // A server that lists nothing still takes a typed model name.
+        for _ in 0.."unreachable/v1".len() {
+            w.key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+        }
+        typed(&mut w, "empty/v1");
+        press(&mut w, KeyCode::Enter);
+        let s = screen(&w);
+        assert!(s.contains("lists no models"), "{s}");
+        assert!(s.contains("Type a model name"), "{s}");
+        press(&mut w, KeyCode::Enter);
+        assert_eq!(w.step, Step::ModelName);
     }
 }

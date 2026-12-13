@@ -569,7 +569,14 @@ pub async fn auto(cfg: &mut Config, options: AutoOptions) -> Result<i32> {
         let servers =
             backends::discover_loopback(&bootstrap_ports(), Duration::from_millis(1500)).await;
         let serving: Vec<_> = servers.iter().filter(|s| !s.models.is_empty()).collect();
-        if serving.is_empty() {
+        if let Some(guarded) = servers.iter().find(|s| s.needs_key)
+            && serving.is_empty()
+        {
+            eprintln!(
+                "local: {} answered but needs an API key; run `declass setup` in a terminal to give it one",
+                guarded.base_url
+            );
+        } else if serving.is_empty() {
             eprintln!(
                 "local: no model server found on loopback; start one ({SERVERS}), then rerun setup"
             );
@@ -835,7 +842,9 @@ fn describe(s: &Server) -> String {
         "{} at {}: {}",
         s.backend.unwrap_or("OpenAI-compatible server"),
         s.base_url,
-        if s.models.is_empty() {
+        if s.needs_key {
+            "needs an API key (`declass setup` asks for it)".to_owned()
+        } else if s.models.is_empty() {
             "no models listed".to_owned()
         } else {
             s.models.join(", ")
