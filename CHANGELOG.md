@@ -1,6 +1,17 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 # Changelog
 
+## Unreleased
+
+### Setup
+
+- Try a typed local server without a key first, and ask for a key only if it answers
+  HTTP 401 or 403. The prompt says what the server answered and has no "none" option.
+  A wrong key is reported as refused.
+- List local servers that need a key instead of hiding them. Choose one to enter its key.
+- Return an unreachable address to its field for correction. A server that lists no models
+  can still use a typed model name. Show messages under the input field.
+
 ## 0.4.1 — 2026-12-12
 
 This patch protects saved credentials when you change providers, preserves manual edits

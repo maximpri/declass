@@ -110,6 +110,7 @@ impl SetupBackend for Backend {
                 backend: s.backend.unwrap_or("OpenAI-compatible server").into(),
                 models: ranked(s.models, None),
                 api_key_env: s.api_key_env.map(str::to_owned),
+                needs_key: s.needs_key,
             })
             .collect();
         let mut warnings = Vec::new();

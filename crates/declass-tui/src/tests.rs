@@ -34,11 +34,13 @@ pub(crate) fn services() -> crate::Services {
                     base_url: "http://127.0.0.1:11434/v1".into(),
                     backend: "Ollama".into(),
                     models: vec!["qwen3:8b".into(), "coder:30b".into()],
+                    needs_key: false,
                 },
                 LocalServer {
                     base_url: "http://127.0.0.1:8080/v1".into(),
                     backend: "llama.cpp server".into(),
                     models: vec![],
+                    needs_key: false,
                 },
             ]
         }),

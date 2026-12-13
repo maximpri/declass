@@ -336,6 +336,9 @@ pub struct Server {
     pub models: Vec<String>,
     /// Environment variable used for discovery and later model requests.
     pub api_key_env: Option<&'static str>,
+    /// It answered HTTP 401 or 403: it serves models only with an API key,
+    /// so `models` is empty until one is given.
+    pub needs_key: bool,
 }
 
 const MAX_LISTING_BYTES: usize = 4 * 1024 * 1024;
@@ -612,7 +615,8 @@ pub fn discovery_key_env(base_url: &str) -> Option<&'static str> {
 }
 
 /// Probes `127.0.0.1` on each of `ports` (short timeouts) and returns the
-/// servers that list models. Nothing but loopback is ever contacted.
+/// servers that list models, and those that refuse to without an API key
+/// ([`Server::needs_key`]). Nothing but loopback is ever contacted.
 pub async fn discover_loopback(ports: &[u16], timeout: Duration) -> Vec<Server> {
     let probes = ports.iter().map(|port| async move {
         let base_url = format!("http://127.0.0.1:{port}/v1");
@@ -628,13 +632,19 @@ pub async fn discover_loopback(ports: &[u16], timeout: Duration) -> Vec<Server> 
             },
         )
         .ok()?;
-        let listing = list_models(&endpoint, key.as_deref(), timeout).await.ok()?;
+        let (listing, needs_key) = match list_models(&endpoint, key.as_deref(), timeout).await {
+            Ok(listing) => (listing, false),
+            // A server that wants a key is still a server: setup asks for it.
+            Err(e) if e == "HTTP 401" || e == "HTTP 403" => (Value::Null, true),
+            Err(_) => return None,
+        };
         let backend = identify(&endpoint, &listing, key.as_deref(), timeout).await;
         Some(Server {
             models: agent_model_ids(&listing),
             base_url,
             backend,
             api_key_env: key.map(|_| api_key_env.unwrap()),
+            needs_key,
         })
     });
     futures_util::future::join_all(probes)
@@ -758,6 +768,7 @@ mod tests {
             backend: None,
             models: models.iter().map(|m| (*m).to_owned()).collect(),
             api_key_env: None,
+            needs_key: false,
         }
     }
 
@@ -899,5 +910,17 @@ mod tests {
                 s.seen()
             );
         }
+    }
+
+    #[tokio::test]
+    async fn discovery_reports_a_server_that_needs_a_key() {
+        let guarded = MockServer::start(&[("GET /v1/models", 401, r#"{"error":"no key"}"#)]);
+        let forbidden = MockServer::start(&[("GET /v1/models", 403, "{}")]);
+        let broken = MockServer::start(&[("GET /v1/models", 500, "{}")]);
+        let found = discover_loopback(&[guarded.port, forbidden.port, broken.port], T).await;
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert!(found.iter().all(|s| s.needs_key && s.models.is_empty()));
+        // A guarded server offers nothing to pick until it has a key.
+        assert_eq!(pick(&found, None), Pick::Nothing);
     }
 }

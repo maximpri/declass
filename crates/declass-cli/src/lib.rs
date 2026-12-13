@@ -1502,6 +1502,7 @@ pub(crate) fn workspace_settings(ws: &Path, emb: &Embedding) -> declass_tui::wor
             backend: s.backend.unwrap_or("OpenAI-compatible server").into(),
             base_url: s.base_url,
             models: s.models,
+            needs_key: s.needs_key,
         })
         .collect()
     });
