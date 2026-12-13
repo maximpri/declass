@@ -1248,11 +1248,8 @@ async fn local(c: &Config, online: bool) -> Vec<Check> {
     }
     if unconfigured {
         // The ports a run would look at (`DECLASS_LOCAL_PORTS` changes them).
-        let found = backends::discover_loopback(
-            &crate::setup::bootstrap_ports(),
-            Duration::from_millis(1500),
-        )
-        .await;
+        let discovery = crate::setup::discover_servers().await;
+        let found = &discovery.servers;
         let names: Vec<String> = found
             .iter()
             .map(|s| {
@@ -1268,11 +1265,15 @@ async fn local(c: &Config, online: bool) -> Vec<Check> {
                 )
             })
             .collect();
-        out.push(if found.is_empty() {
+        let idle = crate::setup::idle_hints(&discovery.idle);
+        out.push(if found.is_empty() && !idle.is_empty() {
+            check("local server", Status::Fail, idle.join(" "))
+                .fix("start its server, then `declass setup`")
+        } else if found.is_empty() {
             check(
                 "local server",
                 Status::Fail,
-                "no local server answered on the loopback preset ports",
+                "no local server answered on the loopback preset ports or the ports local runtimes listen on",
             )
             .fix("start one (Ollama, LM Studio, llama.cpp, vLLM, oMLX, mlx_lm.server), then `declass setup`")
         } else {

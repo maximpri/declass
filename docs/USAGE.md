@@ -579,8 +579,8 @@ before; `--quiet` turns the progress off.
 `/limits`, `/data`, `/audit`, `/runs` for one screen) opens seven screens over the conversation;
 Esc (or `q`) comes back. Models (frontier and local settings, with `declass doctor` offline; `o` adds
 the checks of `declass doctor --online`: connection, context window, and the short built-in prompts
-of the cache and vision checks; `l` looks for local servers on loopback (the preset ports, as
-bootstrap does) and `[` `]` `u` point the local role at one; `c` runs the
+of the cache and vision checks; `l` looks for local servers on loopback (the preset ports and the ports
+local runtimes listen on, as bootstrap does) and `[` `]` `u` point the local role at one; `c` runs the
 cache-reuse probe, two identical short requests to the local model, only when pressed), Sensitivity
 (globs, detectors, custom detector patterns, raw-output commands, secret sinks, bulky thresholds;
 `t` tests a path — sensitive or not and which pattern matched — and `s` tests sample text, showing
@@ -1084,10 +1084,23 @@ declass config set --project images.to_frontier '"never"' # default; "public" al
 ### Local-model setup
 
 **Getting a local model.** `declass setup` probes the local preset ports on `127.0.0.1`, reads
-`/v1/models`, and offers the served text/chat models. Its defaults cover Ollama (11434), LM Studio
-(1234), llama.cpp, LocalAI and MLX (8080), vLLM and oMLX (8000), Jan Desktop (1337), Jan CLI
-(6767), GPT4All (4891), KoboldCpp (5001), and LiteLLM (4000). `DECLASS_LOCAL_PORTS` can replace
-that list, or `declass setup --local-url URL` can select a custom endpoint. A remote local endpoint
+each server's model list (`/v1/models`, or `/engines/v1/models` for Docker Model Runner), and offers
+the served text/chat models. Its defaults cover Ollama (11434), LM Studio (1234), llama.cpp (8080,
+and 9931 for builds since October 2026), LocalAI, MLX and TensorFold (8080), vLLM and oMLX (8000),
+SGLang (30000), LMDeploy (23333), Docker Model Runner (12434), Lemonade (13305), exo (52415),
+mlx-serve (11234), TabbyAPI (5000), Jan Desktop (1337), Jan CLI (6767), GPT4All (4891), KoboldCpp
+(5001), Strata (8095), and LiteLLM (4000).
+
+Setup also finds a runtime on a port it chose itself (`--port`). It lists processes (`ps`),
+recognises local model runtimes by their executables, asks the OS which loopback ports those
+processes listen on (`lsof` on macOS, `ss` on Linux), and probes those ports too, naming each server
+after its process. Command lines are read only to recognise a runtime and are never kept. A
+runtime that runs without serving, such as LM Studio with its server off, is named with how to start
+it. A server that answers HTTP 401 or 403 is listed as needing an API key. On a default port, it
+must refuse with a JSON error, as model APIs do, so other services on those ports don't show up.
+
+`DECLASS_LOCAL_PORTS` replaces the port list and turns off the process scan. Alternatively,
+`declass setup --local-url URL` selects a custom endpoint. A remote local endpoint
 must pass Declass's allowlist and transport checks before discovery contacts it. Jan and LiteLLM
 can use `JAN_API_KEY` and `LITELLM_API_KEY`; only their variable names are saved. Model discovery
 does not download, load or test a model.

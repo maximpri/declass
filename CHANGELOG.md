@@ -9,6 +9,14 @@
   HTTP 401 or 403. The prompt says what the server answered and has no "none" option.
   A wrong key is reported as refused.
 - List local servers that need a key instead of hiding them. Choose one to enter its key.
+- Find local runtimes by their processes, as well as by port. Setup, `declass doctor`, bootstrap
+  and the settings screen probe the loopback ports that recognised runtimes listen on (`lsof` or
+  `ss`). This finds servers started with `--port` and names them after their process. Setup also
+  says how to start a runtime that runs without serving, such as LM Studio with its server off.
+- Add presets and default ports for SGLang, LMDeploy, Docker Model Runner, Lemonade, exo, mlx-serve
+  and TabbyAPI. Probe llama.cpp's new default port 9931 and Strata's 8095.
+- On a default port, count a 401 or 403 as a server needing a key only when the body is JSON.
+  Other services answer there too, such as macOS's AirPlay receiver on port 5000.
 - Return an unreachable address to its field for correction. A server that lists no models
   can still use a typed model name. Show messages under the input field.
 

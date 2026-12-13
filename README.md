@@ -182,7 +182,7 @@ Every session also has a cap on frontier requests, and F2 opens the settings. De
 
 Cloud: Anthropic, OpenAI, Google Gemini, OpenRouter, z.ai, DeepSeek, xAI, Mistral, Groq, Cerebras, Together, Fireworks and Qwen, or any OpenAI-compatible endpoint. With a ChatGPT Plus or Pro plan you can skip the API key: `declass login chatgpt` ([details](docs/USAGE.md#chatgpt-plan)).
 
-Local: Ollama, LM Studio, llama.cpp, vLLM, oMLX, MLX, Jan, GPT4All, KoboldCpp, LocalAI and LiteLLM. The local model needs a context window of about 40K tokens. In hybrid mode it only reads and answers questions, so it doesn't need to be good at coding.
+Local: Ollama, LM Studio, llama.cpp, vLLM, SGLang, oMLX, MLX, mlx-serve, Jan, GPT4All, KoboldCpp, LocalAI, LMDeploy, Docker Model Runner, Lemonade, exo, TabbyAPI and LiteLLM. Setup also finds them on ports of their own choosing, from the processes running. The local model needs a context window of about 40K tokens. In hybrid mode it only reads and answers questions, so it doesn't need to be good at coding.
 
 ## Why not…
 

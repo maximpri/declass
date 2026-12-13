@@ -566,8 +566,11 @@ pub async fn auto(cfg: &mut Config, options: AutoOptions) -> Result<i32> {
         );
         changes.push(("local.model", Value::String(model.into())));
     } else if cfg.origin("local.base_url") == Some(Origin::Default) {
-        let servers =
-            backends::discover_loopback(&bootstrap_ports(), Duration::from_millis(1500)).await;
+        let found = discover_servers().await;
+        for hint in idle_hints(&found.idle) {
+            eprintln!("local: {hint}");
+        }
+        let servers = found.servers;
         let serving: Vec<_> = servers.iter().filter(|s| !s.models.is_empty()).collect();
         if let Some(guarded) = servers.iter().find(|s| s.needs_key)
             && serving.is_empty()
@@ -757,8 +760,8 @@ pub fn local_chosen(cfg: &Config) -> Result<bool> {
 }
 
 /// The local servers setup and bootstrap look for, as advice names them.
-const SERVERS: &str =
-    "Ollama, LM Studio, llama.cpp, vLLM, oMLX, MLX, Jan, GPT4All, KoboldCpp, LocalAI or LiteLLM";
+const SERVERS: &str = "Ollama, LM Studio, llama.cpp, vLLM, SGLang, oMLX, MLX, Jan, KoboldCpp, LocalAI, LMDeploy, \
+Docker Model Runner, Lemonade, exo or LiteLLM";
 
 /// The host port of the local SearXNG the `searxng` preset sets up.
 pub const SEARXNG_PORT: u16 = 8888;
@@ -829,6 +832,33 @@ pub struct Bootstrap {
     pub api_key_env: Option<String>,
 }
 
+/// The local model servers on this machine: those on [`bootstrap_ports`],
+/// and, unless `DECLASS_LOCAL_PORTS` names the ports, those on the ports the
+/// local runtimes running here listen on, with the runtimes that run but
+/// serve nowhere.
+pub(crate) async fn discover_servers() -> backends::Discovery {
+    let timeout = Duration::from_millis(1500);
+    if std::env::var_os("DECLASS_LOCAL_PORTS").is_some() {
+        return backends::Discovery {
+            servers: backends::discover_loopback(&bootstrap_ports(), timeout).await,
+            idle: Vec::new(),
+        };
+    }
+    backends::discover_local(&bootstrap_ports(), timeout).await
+}
+
+/// One line per runtime that runs without serving: how to start it.
+pub(crate) fn idle_hints(idle: &[&str]) -> Vec<String> {
+    idle.iter()
+        .map(|label| {
+            format!(
+                "{label} is running, but its server is not answering: {}.",
+                declass_provider::runtimes::start_hint(label)
+            )
+        })
+        .collect()
+}
+
 /// Loopback ports bootstrap probes: `DECLASS_LOCAL_PORTS` (comma-separated) or the preset ports.
 pub fn bootstrap_ports() -> Vec<u16> {
     std::env::var("DECLASS_LOCAL_PORTS")
@@ -878,12 +908,21 @@ pub async fn bootstrap(cfg: &Config) -> Result<Option<Bootstrap>, i32> {
     let ports = bootstrap_ports();
     let list: Vec<String> = ports.iter().map(u16::to_string).collect();
     eprintln!(
-        "no local model endpoint is configured; looking for a local server on 127.0.0.1 port(s) {}",
-        list.join(", ")
+        "no local model endpoint is configured; looking for a local server on 127.0.0.1 port(s) {}{}",
+        list.join(", "),
+        if std::env::var_os("DECLASS_LOCAL_PORTS").is_some() {
+            ""
+        } else {
+            " and the ports local model runtimes listen on"
+        }
     );
-    let servers = backends::discover_loopback(&ports, Duration::from_millis(1500)).await;
+    let found = discover_servers().await;
+    let servers = found.servers;
     for s in &servers {
         eprintln!("  found {}", describe(s));
+    }
+    for hint in idle_hints(&found.idle) {
+        eprintln!("  {hint}");
     }
     let preferred = cfg.str("local.model").ok();
     match backends::pick(&servers, preferred.as_deref()) {

@@ -80,6 +80,9 @@ pub struct Found {
     pub config_path: String,
     /// Problems worth knowing first (the command sandbox is unavailable, ...).
     pub warnings: Vec<String>,
+    /// Local runtimes that run but serve on no port, each a sentence saying
+    /// how to start its server.
+    pub idle: Vec<String>,
     /// The owner config requires top clearance (`clearance.required = "top"`,
     /// as an earlier setup without a cloud model saves it): saving a cloud
     /// model lifts it, which the review says and which takes `y`.
@@ -1413,11 +1416,17 @@ impl Wizard {
                 match &self.found {
                     None => l.push(Line::styled(format!("{} Looking…", self.spinner()), dim)),
                     Some(found) => {
-                        if found
+                        let serving = found
                             .servers
                             .iter()
-                            .all(|s| s.models.is_empty() && !s.needs_key)
-                        {
+                            .any(|s| !s.models.is_empty() || s.needs_key);
+                        for hint in &found.idle {
+                            l.push(Line::styled(hint.clone(), Style::new().fg(Color::Yellow)));
+                        }
+                        if !found.idle.is_empty() {
+                            l.push(Line::styled("Then press r to look again.", dim));
+                            l.push(Line::default());
+                        } else if !serving {
                             l.push(Line::styled(
                                 "No local model server found on this machine. Install Ollama (https://ollama.com),",
                                 Style::new().fg(Color::Yellow),
@@ -1814,6 +1823,8 @@ mod tests {
                 host: format!("api.{name}.example"),
             };
             let long = *self.long.lock().unwrap();
+            // Read once: two guards of one lock in a single expression deadlock.
+            let locked = *self.locked.lock().unwrap();
             Found {
                 providers: vec![
                     provider("zai", "z.ai GLM", "ZAI_API_KEY", false),
@@ -1837,7 +1848,7 @@ mod tests {
                     api_key_env: None,
                     needs_key: false,
                 })
-                .chain(self.locked.lock().unwrap().then(|| LocalServer {
+                .chain(locked.then(|| LocalServer {
                     base_url: "http://127.0.0.1:1234/needs-key/v1".into(),
                     backend: "LM Studio".into(),
                     models: Vec::new(),
@@ -1847,6 +1858,12 @@ mod tests {
                 .collect(),
                 config_path: "/home/owner/.config/declass/config.toml".into(),
                 warnings: Vec::new(),
+                idle: locked
+                    .then(|| {
+                        "Jan local API is running, but its server is not answering.".to_owned()
+                    })
+                    .into_iter()
+                    .collect(),
                 owner_requires_top: *self.top.lock().unwrap(),
             }
         }
@@ -2423,6 +2440,11 @@ mod tests {
             press(&mut w, KeyCode::Enter);
         }
         let s = screen(&w);
+        assert!(
+            s.contains("Jan local API is running, but its server"),
+            "{s}"
+        );
+        assert!(!s.contains("No local model server found"), "{s}");
         assert!(
             s.contains("LM Studio · http://127.0.0.1:1234/needs-key/v1"),
             "{s}"
