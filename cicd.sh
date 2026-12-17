@@ -116,6 +116,7 @@ done
 mkdir -p "$(dirname "$out")"
 mkdir "$out" || fail "cannot reserve fresh output directory: $out"
 mkdir -p "$cache/tmp" "$out/logs" "$out/assets" "$out/releases"
+caller_tmpdir="${TMPDIR:-}"
 export TMPDIR="$cache/tmp" SOURCE_DATE_EPOCH="$epoch"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$cache/host-target}"
 CARGO_TARGET_DIR=$(read_path "$CARGO_TARGET_DIR")
@@ -123,7 +124,16 @@ export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}"
 # Avoid caller target overrides accidentally cross-compiling the host gate/SBOM.
 unset CARGO_BUILD_TARGET
 printf '== full host gate (%s); log: %s/logs/gate.log\n' "$host" "$out"
+# The gate's tests treat temporary directories as ordinary scratch space, and
+# some of them assume they sit outside any worktree: under the hermetic TMPDIR
+# (inside the cache, inside the checkout) every temporary directory would look
+# like part of this repository. Run the gate with the caller's TMPDIR, and keep
+# the hermetic one for the build below.
+if [ -n "$caller_tmpdir" ]; then
+    export TMPDIR="$caller_tmpdir"
+fi
 tools/gate.sh >"$out/logs/gate.log" 2>&1 || fail "gate failed; see $out/logs/gate.log"
+export TMPDIR="$cache/tmp"
 [ "$(git rev-parse HEAD)" = "$commit" ] && [ -z "$(git status --porcelain)" ] || fail 'checkout changed during the gate'
 printf '== corresponding source\n'
 cargo fetch --locked >"$out/logs/fetch.log" 2>&1
