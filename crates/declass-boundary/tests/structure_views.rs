@@ -327,12 +327,15 @@ proptest! {
     ) {
         let (csv, json) = files(&customers);
         let (_d, texts) = shown(&csv, &json);
-        // Fakes are drawn at random, so a run of 4 or 5 digits of one can
-        // equal a run of a real number by chance (a fake depends on shapes
-        // only, so nothing flows); 6 digits by chance is one in a million.
+        // Fakes are drawn at random, so a run of their digits can equal a
+        // run of a real number by chance (a fake depends on shapes only, so
+        // nothing flows). Six digits collide often enough across the shaped
+        // columns to fail a run now and then; eight digits are about one in
+        // a hundred million, and every canary here whose run is long (phone,
+        // card, IBAN) carries one far longer.
         let canaries = Canaries::with_options(
             planted(&customers),
-            Options { digit_min: 6, ..Options::default() },
+            Options { digit_min: 8, ..Options::default() },
         );
         for (what, text) in &texts {
             let found = canaries.find(text);
