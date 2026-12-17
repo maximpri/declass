@@ -392,14 +392,29 @@ mod tests {
 
     #[tokio::test]
     async fn the_cli_judges_run_through_isolated_processes() {
-        // The version line is the program's first --version line.
-        assert_eq!(cli_version("echo").as_deref(), Some("--version"));
-        assert!(cli_version("definitely-not-a-program-xyz").is_none());
         // An isolated directory is created empty and can be removed again.
         let dir = isolated_dir().unwrap();
         assert!(dir.is_dir());
         assert!(std::fs::read_dir(&dir).unwrap().next().is_none());
         std::fs::remove_dir_all(&dir).unwrap();
+        // The version line is the program's first --version line. The probe
+        // is a script with one known line: real programs disagree across
+        // platforms (GNU echo takes --version as its own flag; BSD echo
+        // prints it back).
+        let sdir = isolated_dir().unwrap();
+        let script = sdir.join("fake-judge");
+        std::fs::write(&script, "#!/bin/sh\necho fake-judge 9.9.9\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        assert_eq!(
+            cli_version(script.to_str().expect("a UTF-8 path")).as_deref(),
+            Some("fake-judge 9.9.9")
+        );
+        assert!(cli_version("definitely-not-a-program-xyz").is_none());
+        std::fs::remove_dir_all(&sdir).unwrap();
         // run() feeds stdin and returns stdout.
         let out = run(tokio::process::Command::new("/bin/cat"), "hello")
             .await
