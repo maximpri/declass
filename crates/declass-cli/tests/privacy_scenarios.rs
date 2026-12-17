@@ -315,7 +315,7 @@ async fn a_secret_restored_into_a_config_file_never_comes_back_through_a_command
         "{edited}"
     );
     let ran = &f.results_of("run_command")[0];
-    assert!(ran.contains("Operation not permitted"), "{ran}");
+    assert!(ran.contains(declass_sandbox::DENIAL_MESSAGE), "{ran}");
     let read = &f.results_of("read_file")[1];
     assert!(read.contains("Raw content is withheld"), "{read}");
     f.assert_no_leak(&f.canaries([]));

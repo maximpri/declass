@@ -607,7 +607,11 @@ async fn a_hybrid_sub_agent_sees_only_what_the_boundary_presents_and_leaks_nothi
     );
     let last = results(&child[7]);
     assert!(last[0].contains("ask_local(handle="), "{}", last[0]);
-    assert!(last[3].contains("Operation not permitted"), "{}", last[3]);
+    assert!(
+        last[3].contains(declass_sandbox::DENIAL_MESSAGE),
+        "{}",
+        last[3]
+    );
     assert!(
         last[4].contains("cannot read sensitive data"),
         "{}",
