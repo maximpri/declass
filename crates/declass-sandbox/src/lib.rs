@@ -3486,3 +3486,159 @@ mod linker_tests {
         assert!(!err.contains("couldn't create cache file"), "{err}");
     }
 }
+
+#[cfg(test)]
+mod pure_fn_tests {
+    use super::*;
+
+    fn spec_at(root: &Path) -> Spec {
+        Spec {
+            workspace: root.join("ws"),
+            scratch: root.join("scratch"),
+            network: Network::Off,
+            timeout: Duration::from_secs(30),
+            output_cap: 4096,
+            spill_file: None,
+            extra_env: vec![],
+            deny_read: Vec::new(),
+            readable_home_secrets: Vec::new(),
+            pin_readable: Vec::new(),
+            read_only: false,
+        }
+    }
+
+    #[test]
+    fn quote_wraps_paths_and_refuses_the_unquotable() {
+        assert_eq!(quote(Path::new("/a/b")).unwrap(), "\"/a/b\"");
+        assert!(quote(Path::new("/a\"b")).is_err(), "a quote is refused");
+        assert!(quote(Path::new("/a\\b")).is_err(), "a backslash is refused");
+    }
+
+    #[test]
+    fn regex_escape_backslashes_every_metacharacter() {
+        assert_eq!(regex_escape("a.b"), "a\\.b");
+        assert_eq!(
+            regex_escape("[]{}()*+?|^$\\"),
+            "\\[\\]\\{\\}\\(\\)\\*\\+\\?\\|\\^\\$\\\\"
+        );
+        assert_eq!(regex_escape("plain"), "plain");
+    }
+
+    #[test]
+    fn shows_denial_reads_the_platform_message_in_either_casing() {
+        let mk = |out: &[u8], err: &[u8]| Output {
+            exit_code: Some(1),
+            timed_out: false,
+            interrupted: false,
+            stdout: out.to_vec(),
+            stderr: err.to_vec(),
+            stdout_total: out.len(),
+            stderr_total: err.len(),
+            spilled_to: None,
+            removed_reserved: Vec::new(),
+            memory_kills: Vec::new(),
+            duration: Duration::ZERO,
+        };
+        assert!(mk(b"x operation not permitted", b"").shows_denial());
+        assert!(mk(b"", b"PERMISSION DENIED").shows_denial());
+        assert!(!mk(b"all good", b"no problem").shows_denial());
+    }
+
+    #[test]
+    fn proxy_env_points_every_client_at_the_loopback_proxy() {
+        let env = proxy_env(41000);
+        let get = |k: &str| {
+            env.iter()
+                .find(|(n, _)| n == k)
+                .map(|(_, v)| v.clone())
+                .unwrap_or_default()
+        };
+        assert_eq!(get("HTTP_PROXY"), "http://127.0.0.1:41000");
+        assert_eq!(get("HTTPS_PROXY"), "http://127.0.0.1:41000");
+        assert_eq!(get("CARGO_HTTP_PROXY"), "http://127.0.0.1:41000");
+        assert_eq!(get("NO_PROXY"), "localhost,127.0.0.1,::1");
+        assert_eq!(get("NODE_USE_ENV_PROXY"), "1");
+        assert!(
+            get("MAVEN_OPTS").contains("proxyPort=41000"),
+            "{}",
+            get("MAVEN_OPTS")
+        );
+    }
+
+    #[test]
+    fn network_maps_a_flag_and_knows_when_it_is_off() {
+        assert!(!Network::from(true).is_off());
+        assert!(Network::from(false).is_off());
+        assert!(Network::default().is_off());
+    }
+
+    #[test]
+    fn writable_roots_are_the_workspace_and_scratch() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().canonicalize().unwrap();
+        let s = spec_at(&root);
+        let roots = writable_roots(&s);
+        assert!(roots.contains(&s.workspace), "{roots:?}");
+        assert!(roots.contains(&s.scratch), "{roots:?}");
+    }
+
+    #[test]
+    fn locate_applies_dot_and_dotdot() {
+        let base = Path::new("/a/b");
+        assert_eq!(locate(base, Path::new("c/d")), PathBuf::from("/a/b/c/d"));
+        assert_eq!(locate(base, Path::new("../c")), PathBuf::from("/a/c"));
+        assert_eq!(locate(base, Path::new("./c")), PathBuf::from("/a/b/c"));
+    }
+
+    #[test]
+    fn resolvable_ancestor_finds_the_deepest_resolvable_folder() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("ws/config/secrets")).unwrap();
+        let p = root.join("ws/config/secrets/key.pem");
+        let (base, rest) = resolvable_ancestor(&p).unwrap();
+        assert_eq!(base, root.join("ws/config/secrets").canonicalize().unwrap());
+        assert_eq!(rest, PathBuf::from("key.pem"));
+    }
+
+    #[test]
+    fn pinned_folders_are_the_ancestors_inside_the_writable_root() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().canonicalize().unwrap();
+        let ws = root.join("ws");
+        let target = ws.join("config/secrets/key.pem");
+        let pinned = pinned_folders(&[target], std::slice::from_ref(&ws));
+        assert!(pinned.contains(&ws.join("config")), "{pinned:?}");
+        assert!(pinned.contains(&ws.join("config/secrets")), "{pinned:?}");
+        // The workspace root is a mount point already, not pinned.
+        assert!(!pinned.contains(&ws), "{pinned:?}");
+    }
+
+    #[test]
+    fn stand_in_targets_resolve_existing_paths_and_skip_absent_ones() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().canonicalize().unwrap();
+        let ws = root.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("a.txt"), "x").unwrap();
+        std::fs::write(ws.join("b.txt"), "x").unwrap();
+        let deny = vec![ws.join("a.txt"), ws.join("b.txt"), ws.join("absent")];
+        let targets = stand_in_targets(&deny, std::slice::from_ref(&ws)).unwrap();
+        assert_eq!(targets.len(), 2, "the absent path is skipped: {targets:?}");
+        assert!(targets.contains(&ws.join("a.txt").canonicalize().unwrap()));
+        assert!(targets.contains(&ws.join("b.txt").canonicalize().unwrap()));
+    }
+
+    #[test]
+    fn home_secrets_present_under_home_are_listed() {
+        let d = tempfile::tempdir().unwrap();
+        let home = d.path().canonicalize().unwrap();
+        let ws = home.join("ws");
+        std::fs::create_dir_all(home.join(".ssh")).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        let secrets = home_secrets_in(&home, &ws);
+        assert!(secrets.contains(&home.join(".ssh")), "{secrets:?}");
+        // A secret that is not there is not listed.
+        assert!(!secrets.contains(&home.join(".netrc")), "{secrets:?}");
+    }
+}

@@ -653,4 +653,21 @@ mod tests {
         assert_eq!(judges.join(","), lanes::judge_cli::DEFAULT_JUDGES);
         assert!(models.is_empty());
     }
+
+    #[test]
+    fn seeds_parse_ranges_and_single_values() {
+        assert_eq!(parse_seeds("1,2,3").unwrap(), vec![1, 2, 3]);
+        assert_eq!(parse_seeds("5-8").unwrap(), vec![5, 6, 7, 8]);
+        assert_eq!(parse_seeds("1-2, 7").unwrap(), vec![1, 2, 7]);
+        assert!(parse_seeds("3-1").is_err(), "reversed range");
+        assert!(parse_seeds("x").is_err(), "not a number");
+        assert!(parse_seeds("1-2-3").is_err(), "two dashes");
+    }
+
+    #[tokio::test]
+    async fn the_harness_selftest_passes() {
+        // Canaries, the leak proxy against a dead upstream and the statistics:
+        // all on loopback, no model service.
+        selftest().await.unwrap();
+    }
 }

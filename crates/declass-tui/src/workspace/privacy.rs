@@ -1178,4 +1178,144 @@ mod tests {
         assert!(expanded.contains("Full record"), "{expanded}");
         assert!(text(&p, None).contains("Lantern — needed to win"));
     }
+
+    #[test]
+    fn bounded_keeps_short_text_and_flags_a_truncated_preview() {
+        let small = bounded("hello");
+        assert!(small.contains("hello"), "{small}");
+        assert!(!small.contains("Preview limited"), "{small}");
+        let long = "a".repeat(TEXT_LIMIT + 500);
+        let out = bounded(&long);
+        assert!(out.contains("Preview limited to 64 KiB"), "{out}");
+        assert!(out.chars().count() < long.chars().count());
+    }
+
+    #[test]
+    fn short_flattens_newlines_and_elides_beyond_the_max() {
+        assert_eq!(short("hi", 5), "hi");
+        assert_eq!(short("hello world", 5), "hello…");
+        assert_eq!(short("a\nb", 5), "a b");
+        assert_eq!(short("ab", 2), "ab");
+    }
+
+    #[test]
+    fn time_renders_the_day_seconds_as_hh_mm_ss() {
+        assert_eq!(time(0), "00:00:00");
+        assert_eq!(time(3_661_000), "01:01:01");
+        assert_eq!(time(86_400_000), "00:00:00");
+        assert_eq!(time(59 * 60_000 + 59_000), "00:59:59");
+    }
+
+    #[test]
+    fn content_pulls_text_out_of_each_provider_shape() {
+        assert_eq!(content(&json!("plain")), "plain");
+        assert_eq!(content(&json!([{"text": "a"}, {"text": "b"}])), "a\nb");
+        assert_eq!(
+            content(&json!([{"other": 1}])),
+            "[non-text content; inspect /audit]"
+        );
+        assert_eq!(content(&json!(123)), "");
+    }
+
+    #[test]
+    fn results_finds_tool_output_in_every_dialect() {
+        let messages = json!({"messages": [
+            {"role": "tool", "tool_call_id": "c1", "content": "out"},
+            {"type": "function_call_output", "call_id": "c2", "output": "out2"},
+            {"content": [{"type": "tool_result", "tool_use_id": "c3", "content": "out3"}]}
+        ]});
+        assert_eq!(
+            results(&messages),
+            vec![
+                ("c1".to_string(), "out".to_string()),
+                ("c2".to_string(), "out2".to_string()),
+                ("c3".to_string(), "out3".to_string()),
+            ]
+        );
+        // The "input" key is accepted in place of "messages".
+        let input = json!({"input": [{"role": "tool", "tool_call_id": "c9", "content": "x"}]});
+        assert_eq!(results(&input), vec![("c9".to_string(), "x".to_string())]);
+        // A request with no tool output yields nothing.
+        assert!(results(&json!({"messages": [{"role": "user", "content": "hi"}]})).is_empty());
+    }
+
+    #[test]
+    fn plain_title_names_each_tool_and_passes_unknown_ones_through() {
+        let title = |tool: &str| -> String {
+            let a = Activity {
+                tool: tool.into(),
+                ..Default::default()
+            };
+            plain_title(&a).to_string()
+        };
+        assert_eq!(title("read_file"), "Read file");
+        assert_eq!(title("web_search"), "Searched web");
+        assert_eq!(title("run_command"), "Ran command");
+        assert_eq!(title("Request 5"), "Checked model request");
+        assert_eq!(title("mystery"), "mystery");
+    }
+
+    #[test]
+    fn plain_status_reports_notices_and_cloud_allowances() {
+        let status = |tool: &str, notice: bool, matched: bool| -> String {
+            let a = Activity {
+                tool: tool.into(),
+                notice,
+                ..Default::default()
+            };
+            plain_status(&a, matched).to_string()
+        };
+        assert_eq!(status("File access denied", true, false), "Access blocked");
+        assert_eq!(status("Request 3", true, false), "Sensitive text filtered");
+        assert_eq!(
+            status("something", true, false),
+            "Privacy decision recorded"
+        );
+        assert_eq!(
+            status("read_file", false, true),
+            "Allowed for cloud request"
+        );
+    }
+
+    #[test]
+    fn source_name_prefers_a_resolvable_handle_then_the_target() {
+        // No run dir: a handle that cannot be resolved is "Stored source".
+        let handled = source_name(
+            &Activity {
+                handle: Some("h1".into()),
+                ..Default::default()
+            },
+            None,
+        );
+        assert_eq!(handled, "Stored source");
+        // No handle: the target, trimmed of web-content framing.
+        let target = source_name(
+            &Activity {
+                target: "web content from example.test (untrusted)".into(),
+                ..Default::default()
+            },
+            None,
+        );
+        assert_eq!(target, "example.test");
+    }
+
+    #[test]
+    fn handle_source_reads_only_the_sidecar_and_refuses_bad_handles() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("handles")).unwrap();
+        std::fs::write(
+            dir.path().join("handles/h42.source"),
+            "web content from example.test",
+        )
+        .unwrap();
+        let got = handle_source(dir.path(), "h42").unwrap();
+        assert!(got.contains("example.test"), "{got}");
+        // Malformed handles are refused before any disk access.
+        assert_eq!(handle_source(dir.path(), "x42"), None);
+        assert_eq!(handle_source(dir.path(), "h"), None);
+        assert_eq!(handle_source(dir.path(), "h12345678901"), None);
+        assert_eq!(handle_source(dir.path(), "h12a"), None);
+        // A well-formed handle with no sidecar reads as nothing.
+        assert_eq!(handle_source(dir.path(), "h7"), None);
+    }
 }

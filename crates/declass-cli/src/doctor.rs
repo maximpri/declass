@@ -1958,4 +1958,246 @@ mod tests {
             assert!(keys.detail.starts_with("1 release signer"));
         }
     }
+
+    #[test]
+    fn worst_and_exit_code_track_the_most_severe_check() {
+        assert_eq!(worst(&[]), Status::Pass);
+        let skip = check("skip", Status::Skip, "n/a");
+        let pass = check("pass", Status::Pass, "ok");
+        let warn = check("warn", Status::Warn, "hmm");
+        let fail = check("fail", Status::Fail, "bad");
+        assert_eq!(worst(&[skip.clone(), pass.clone()]), Status::Pass);
+        assert_eq!(exit_code(&[skip.clone(), pass.clone()]), 0);
+        assert_eq!(worst(&[pass.clone(), warn.clone()]), Status::Warn);
+        assert_eq!(exit_code(&[pass.clone(), warn.clone()]), 1);
+        assert_eq!(worst(&[warn, fail.clone()]), Status::Fail);
+        assert_eq!(exit_code(&[fail]), 2);
+    }
+
+    #[test]
+    fn render_text_tags_every_status_and_lists_the_fix_lines() {
+        let checks = vec![
+            check("a", Status::Pass, "ok"),
+            Check::new("b", Status::Warn, "hmm").fix("first\nsecond"),
+            check("c", Status::Fail, "bad"),
+            check("d", Status::Skip, "n/a"),
+        ];
+        let offline = render_text(&checks, false);
+        assert!(offline.contains("offline: no network"), "{offline}");
+        for tag in ["PASS", "WARN", "FAIL", "SKIP"] {
+            assert!(offline.contains(tag), "{tag} missing from {offline}");
+        }
+        assert!(offline.contains("fix: first"), "{offline}");
+        assert!(offline.contains("second"), "{offline}");
+        assert!(offline.contains("result: fail"), "{offline}");
+        let online = render_text(&checks, true);
+        assert!(
+            online.contains("online: contacted the configured servers"),
+            "{online}"
+        );
+        assert!(!online.contains("offline: no network"), "{online}");
+    }
+
+    #[test]
+    fn config_checks_report_permissions_and_defaults() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let owner = d.path().join("owner.toml");
+        let project = d.path().join("project.toml");
+        // Neither file exists yet.
+        let c = Config::load(&owner, Some(&project)).unwrap();
+        let none = config_loaded(&c, &owner, &project);
+        assert_eq!(none.status, Status::Pass, "{none:?}");
+        assert!(none.detail.contains("(none)"), "{}", none.detail);
+        // A group- or world-readable owner config is a warning.
+        std::fs::write(&owner, "").unwrap();
+        std::fs::set_permissions(&owner, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let loose = config_loaded(&c, &owner, &project);
+        assert_eq!(loose.status, Status::Warn, "{loose:?}");
+        assert!(
+            loose.detail.contains("readable by other users"),
+            "{}",
+            loose.detail
+        );
+        assert!(loose.fix.unwrap().contains("chmod 600"));
+        // Private again: a pass, now counting the file.
+        std::fs::set_permissions(&owner, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let tight = config_loaded(&c, &owner, &project);
+        assert_eq!(tight.status, Status::Pass, "{tight:?}");
+        assert!(tight.detail.contains("(0 set)"), "{}", tight.detail);
+        // Defaults loosen nothing, and an unset vision key reports as off.
+        let posture = posture(&c);
+        assert_eq!(posture.status, Status::Pass, "{posture:?}");
+        assert!(
+            posture.detail.contains("no setting is looser"),
+            "{}",
+            posture.detail
+        );
+        let v = vision_offline("vision", &c, "frontier.vision");
+        assert_eq!(v.status, Status::Skip, "{v:?}");
+        assert!(
+            v.detail.contains("frontier.vision is false"),
+            "{}",
+            v.detail
+        );
+    }
+
+    #[test]
+    fn approval_and_network_follow_the_configured_values() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let owner = d.path().join("owner.toml");
+        let project = d.path().join("project.toml");
+        let c = Config::load(&owner, Some(&project)).unwrap();
+        // Whatever the defaults are, they answer with a pass.
+        assert_eq!(approval(&c).status, Status::Pass);
+        assert_eq!(command_network(&c).status, Status::Pass);
+
+        std::fs::write(
+            &owner,
+            "[oversight]\napprove = \"off\"\n\n[sandbox]\nnetwork = \"all\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&owner, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let c = Config::load(&owner, Some(&project)).unwrap();
+        let a = approval(&c);
+        assert!(
+            a.detail.starts_with("off: actions run without asking"),
+            "{}",
+            a.detail
+        );
+        let n = command_network(&c);
+        assert!(
+            n.detail
+                .starts_with("all: sandboxed commands reach any host"),
+            "{}",
+            n.detail
+        );
+
+        std::fs::write(
+            &owner,
+            "[oversight]\napprove = \"risky\"\n\n[sandbox]\nnetwork = \"off\"\n",
+        )
+        .unwrap();
+        let c = Config::load(&owner, Some(&project)).unwrap();
+        assert!(approval(&c).detail.starts_with("risky: sensitive_data"));
+        assert!(
+            command_network(&c)
+                .detail
+                .starts_with("off: sandboxed commands have no network")
+        );
+    }
+
+    #[test]
+    fn disk_audit_and_retention_read_the_workspace() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = d.path().join("ws");
+        std::fs::create_dir(&ws).unwrap();
+        // Free space is reported for any readable workspace.
+        let free = disk(&ws);
+        assert!(
+            free.detail.contains("GiB free for run data"),
+            "{}",
+            free.detail
+        );
+        // A workspace that cannot be stat'd warns.
+        let gone = disk(Path::new("/declass-no-such-directory"));
+        assert_eq!(gone.status, Status::Warn, "{gone:?}");
+        assert!(gone.detail.contains("cannot read free space"));
+
+        // No runs yet.
+        let a = audit(&ws);
+        assert_eq!(a.status, Status::Pass, "{a:?}");
+        assert!(
+            a.detail.contains("no runs in this workspace yet"),
+            "{}",
+            a.detail
+        );
+        // An unreadable log fails the chain.
+        std::fs::create_dir_all(ws.join(".declass/audit")).unwrap();
+        std::fs::write(ws.join(".declass/audit/run-1.jsonl"), "not a record\n").unwrap();
+        let bad = audit(&ws);
+        assert_eq!(bad.status, Status::Fail, "{bad:?}");
+        assert!(
+            bad.detail.contains("altered since the run"),
+            "{}",
+            bad.detail
+        );
+        assert!(bad.fix.is_some());
+
+        // Retention sees an empty run store, and a missing one cannot be inspected.
+        std::fs::create_dir_all(ws.join(".declass/runs")).unwrap();
+        let c = Config::load(&d.path().join("owner.toml"), None).unwrap();
+        let r = retention(&ws, &c);
+        assert_eq!(r.status, Status::Pass, "{r:?}");
+        assert!(
+            r.detail.contains("no raw run data older than 14 day(s)"),
+            "{}",
+            r.detail
+        );
+        // A workspace with no run store at all is equally quiet.
+        let w = retention(Path::new("/declass-no-such-directory"), &c);
+        assert_eq!(w.status, Status::Pass, "{w:?}");
+    }
+
+    #[test]
+    fn sandbox_git_and_instructions_probe_the_environment() {
+        let s = sandbox();
+        match s.status {
+            Status::Pass => assert!(
+                s.detail.contains("Seatbelt") || s.detail.contains("bubblewrap"),
+                "{}",
+                s.detail
+            ),
+            Status::Fail => assert!(s.fix.is_some()),
+            other => panic!("sandbox check came back {other:?}"),
+        }
+        let d = tempfile::tempdir().unwrap();
+        let checks = git(d.path());
+        assert!(!checks.is_empty());
+        assert_eq!(checks[0].name.as_ref(), "git");
+        // A plain folder is not a repository, and that is said.
+        if checks.len() > 1 {
+            assert_eq!(checks[1].name.as_ref(), "workspace");
+            assert!(checks[1].detail.contains("is not a git repository"));
+        }
+        // Instructions in the workspace are discovered.
+        std::fs::write(d.path().join("AGENTS.md"), "# Rules\nKeep it tidy.\n").unwrap();
+        let i = instructions(d.path());
+        assert_eq!(i.status, Status::Pass, "{i:?}");
+        assert!(i.detail.contains("AGENTS.md"), "{}", i.detail);
+        assert!(i.detail.contains("Discovered for startup"), "{}", i.detail);
+    }
+
+    #[test]
+    fn version_render_json_and_plan_sign_in_describe_the_product() {
+        let declass = version(&Product::default());
+        assert_eq!(declass.status, Status::Pass);
+        assert!(declass.detail.starts_with("declass "), "{}", declass.detail);
+        assert!(
+            !declass.detail.contains("Declass Core"),
+            "{}",
+            declass.detail
+        );
+        let acme = version(&Product::new("acme", "1.2.3"));
+        assert!(acme.detail.starts_with("acme 1.2.3"), "{}", acme.detail);
+        assert!(acme.detail.contains("Declass Core"), "{}", acme.detail);
+
+        let checks = vec![check("a", Status::Pass, "ok")];
+        let json = render_json(&checks, false, &Product::default());
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(v["online"], false);
+        assert_eq!(v["result"], "pass");
+        assert!(v.get("product").is_none());
+        let json = render_json(&checks, true, &Product::new("acme", "1.2.3"));
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(v["product"], "acme");
+        assert!(v["core_version"].is_string());
+
+        // The ChatGPT sign-in refuses any other endpoint or dialect.
+        let bad = plan_sign_in("https://example.invalid", Dialect::Responses);
+        assert_eq!(bad.status, Status::Fail, "{bad:?}");
+        assert!(bad.detail.contains("sent only to"), "{}", bad.detail);
+        assert!(bad.fix.unwrap().contains("preset chatgpt"));
+    }
 }

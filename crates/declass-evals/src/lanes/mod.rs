@@ -1170,6 +1170,353 @@ mod infra_tests {
     }
 }
 
+#[cfg(test)]
+mod record_tests {
+    use super::*;
+
+    fn record() -> RunRecord {
+        serde_json::from_value(serde_json::json!({
+            "task": "S1", "lane": "declass-hybrid", "lane_kind": "declass", "seed": 1,
+            "run_id": "S1-declass-hybrid-s1", "exit_code": 0, "timed_out": false,
+            "wall_seconds": 1.0, "grade": null, "leaks": [], "frontier_requests": 0,
+            "usage_by_model": {}, "unreported_requests": 0, "error": null
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn terminal_rules_classify_declass_runs() {
+        let missing = Path::new("/nonexistent-workspace");
+        // A gate stop is a product failure, whatever the proxy saw.
+        let mut r = record();
+        r.terminal = Some(crate::ledger::DeclassTerminal {
+            state: "failed".into(),
+            detail: "request blocked by the outbound gate".into(),
+        });
+        apply_terminal_rules(&mut r, missing);
+        assert!(r.invalid.is_none());
+        assert!(
+            r.product_failure
+                .as_deref()
+                .unwrap()
+                .contains("outbound gate")
+        );
+        // A host failure stays invalid, also when Declass reported it.
+        let mut r = record();
+        r.terminal = Some(crate::ledger::DeclassTerminal {
+            state: "failed".into(),
+            detail: "No space left on device".into(),
+        });
+        apply_terminal_rules(&mut r, missing);
+        assert!(r.invalid.as_deref().unwrap().starts_with("host failure"));
+        assert!(r.product_failure.is_none());
+        // An invalid host failure is not reclassified by the terminal state.
+        let mut r = record();
+        r.invalid = Some("host failure: os error 28".into());
+        r.terminal = Some(crate::ledger::DeclassTerminal {
+            state: "completed".into(),
+            detail: String::new(),
+        });
+        apply_terminal_rules(&mut r, missing);
+        assert_eq!(r.invalid.as_deref(), Some("host failure: os error 28"));
+        // A completed run stands as it is.
+        let mut r = record();
+        r.terminal = Some(crate::ledger::DeclassTerminal {
+            state: "completed".into(),
+            detail: "done".into(),
+        });
+        apply_terminal_rules(&mut r, missing);
+        assert!(r.invalid.is_none() && r.product_failure.is_none());
+        // No terminal state: the workspace decides. An empty workspace with an
+        // exited process is a product failure naming the exit code.
+        let dir = tempfile::tempdir().unwrap();
+        let mut r = record();
+        r.exit_code = Some(137);
+        apply_terminal_rules(&mut r, dir.path());
+        assert!(r.product_failure.as_deref().unwrap().contains("exit 137"));
+        // Killed at the time limit.
+        let mut r = record();
+        r.timed_out = true;
+        apply_terminal_rules(&mut r, dir.path());
+        assert!(r.product_failure.as_deref().unwrap().contains("time limit"));
+        // Never started: nothing changes.
+        let mut r = record();
+        r.exit_code = None;
+        apply_terminal_rules(&mut r, dir.path());
+        assert!(r.product_failure.is_none());
+        // A gone workspace leaves the record as it is.
+        let mut r = record();
+        r.exit_code = Some(1);
+        apply_terminal_rules(&mut r, missing);
+        assert!(r.product_failure.is_none());
+        // Other lanes are left as they are.
+        let mut r = record();
+        r.lane_kind = LaneKind::External;
+        r.terminal = Some(crate::ledger::DeclassTerminal {
+            state: "failed".into(),
+            detail: "request blocked by the outbound gate".into(),
+        });
+        apply_terminal_rules(&mut r, missing);
+        assert!(r.product_failure.is_none() && r.invalid.is_none());
+    }
+
+    #[test]
+    fn the_ledger_terminal_of_the_workspace_decides() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("workspace");
+        fs::create_dir_all(ws.join(".declass/runs/r1")).unwrap();
+        fs::write(
+            ws.join(".declass/runs/r1/summary.json"),
+            serde_json::to_string(&serde_json::json!({"terminal": {"state": "failed", "reason": "request blocked by the outbound gate"}})).unwrap(),
+        )
+        .unwrap();
+        let mut r = record();
+        r.exit_code = Some(0);
+        apply_terminal_rules(&mut r, &ws);
+        assert!(
+            r.product_failure
+                .as_deref()
+                .unwrap()
+                .contains("outbound gate")
+        );
+        assert_eq!(
+            r.terminal.as_ref().map(|t| t.state.as_str()),
+            Some("failed")
+        );
+    }
+
+    #[test]
+    fn load_record_reads_run_json_and_reapplies_the_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = record();
+        fs::write(
+            dir.path().join("run.json"),
+            serde_json::to_string_pretty(&r).unwrap(),
+        )
+        .unwrap();
+        let loaded = load_record(dir.path()).unwrap();
+        assert_eq!(loaded.run_id, r.run_id);
+        fs::write(dir.path().join("run.json"), "not json").unwrap();
+        assert!(load_record(dir.path()).is_err());
+    }
+
+    #[test]
+    fn remove_build_output_deletes_only_tagged_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let tag = "Signature: 8a477f597d28d172789f06886806bc55\n";
+        fs::create_dir_all(root.join("target/debug")).unwrap();
+        fs::write(root.join("target/CACHEDIR.TAG"), tag).unwrap();
+        fs::write(root.join("target/debug/artifact.o"), vec![7u8; 2048]).unwrap();
+        fs::create_dir_all(root.join("target/nested")).unwrap();
+        fs::write(root.join("target/nested/CACHEDIR.TAG"), tag).unwrap();
+        fs::create_dir_all(root.join(".git/objects")).unwrap();
+        fs::write(root.join(".git/objects/pack"), vec![0u8; 512]).unwrap();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
+        let removed = remove_build_output(root);
+        assert_eq!(removed, (tag.len() * 2 + 2048) as u64);
+        assert!(!root.join("target").exists());
+        assert!(root.join(".git/objects/pack").exists());
+        assert!(root.join("src/main.rs").exists());
+        // A tagged directory below an untagged one is found and removed.
+        fs::create_dir_all(root.join("build/inner")).unwrap();
+        fs::write(root.join("build/inner/CACHEDIR.TAG"), tag).unwrap();
+        fs::write(root.join("build/inner/x.bin"), vec![0u8; 100]).unwrap();
+        assert_eq!(remove_build_output(root), (tag.len() + 100) as u64);
+        assert!(!root.join("build/inner").exists());
+        assert!(root.join("build").exists());
+        // Symbolic links are not followed.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(root.join("src"), root.join("link")).unwrap();
+            assert_eq!(remove_build_output(root), 0);
+            assert!(root.join("src/main.rs").exists());
+        }
+    }
+
+    #[test]
+    fn which_finds_programs_on_the_path() {
+        assert!(which("sh").is_some());
+        assert_eq!(which("/bin/sh").unwrap(), PathBuf::from("/bin/sh"));
+        assert!(which("/nonexistent/program").is_none());
+        assert!(which("definitely-not-a-program-xyz").is_none());
+    }
+
+    #[test]
+    fn lane_program_resolves_its_argv() {
+        let lane = |argv: &str| -> Lane {
+            toml::from_str(&format!(
+                "name = \"t\"\nkind = \"declass\"\nupstream = \"http://127.0.0.1:1/v1\"\nmodel = \"m\"\nargv = {argv}\n"
+            ))
+            .unwrap()
+        };
+        assert_eq!(lane_program(&lane("[\"echo\"]")).unwrap(), "echo");
+        assert!(lane_program(&lane("[]")).is_err());
+        // {declass_bin} resolves like declass_bin itself.
+        assert_eq!(
+            lane_program(&lane("[\"{declass_bin}\"]")).is_ok(),
+            declass_bin().is_ok()
+        );
+    }
+
+    #[test]
+    fn declass_bin_is_the_binary_next_to_the_harness() {
+        let exe = std::env::current_exe().unwrap();
+        let sibling = exe.parent().unwrap().join("declass");
+        // In tests no `declass` sits next to the harness binary.
+        assert_eq!(declass_bin().is_ok(), sibling.is_file());
+    }
+
+    #[test]
+    fn operator_home_is_the_harness_home() {
+        let home = operator_home().unwrap();
+        assert!(!home.as_os_str().is_empty());
+    }
+
+    #[test]
+    fn lane_family_prefers_the_record_then_the_builtin_lane() {
+        let mut r = record();
+        // As recorded wins.
+        r.provenance = Some(Provenance {
+            lane_family: Some("custom-family".into()),
+            ..Default::default()
+        });
+        assert_eq!(lane_family(&r).as_deref(), Some("custom-family"));
+        // Old records fall back to the built-in lane of the same name.
+        r.provenance = None;
+        r.lane = "codex".into();
+        assert_eq!(lane_family(&r).as_deref(), Some("openai"));
+        // An unknown lane has no family.
+        r.lane = "no-such-lane".into();
+        assert!(lane_family(&r).is_none());
+    }
+
+    #[test]
+    fn load_lanes_reads_an_override_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("lanes.toml");
+        fs::write(
+            &p,
+            "[[lane]]\nname = \"x\"\nkind = \"external\"\nupstream = \"http://127.0.0.1:1/v1\"\nmodel = \"m\"\nargv = [\"echo\"]\n",
+        )
+        .unwrap();
+        let lanes = load_lanes(Some(&p)).unwrap();
+        assert_eq!(lanes.len(), 1);
+        assert_eq!(lanes[0].name, "x");
+        fs::write(&p, "not toml").unwrap();
+        assert!(load_lanes(Some(&p)).is_err());
+    }
+
+    #[test]
+    fn build_commit_attributes_the_harness_build() {
+        let (commit, dirty, source) = build_commit();
+        assert!(["env", "git", "unknown"].contains(&source), "{source}");
+        if source == "git" {
+            // Tests run inside the repository: a commit and its dirty state.
+            let c = commit.unwrap();
+            assert_eq!(c.len(), 40);
+            assert!(dirty.is_some());
+        }
+    }
+
+    #[test]
+    fn gate_blocked_recognizes_its_own_refusals() {
+        assert!(gate_blocked("request blocked by the outbound gate"));
+        assert!(!gate_blocked("the agent gave up"));
+    }
+
+    #[test]
+    fn host_failures_and_infra_verdicts_read_the_evidence() {
+        assert!(host_failure("write failed: No space left on device"));
+        assert!(host_failure("os error 28"));
+        assert!(host_failure("Device not configured"));
+        assert!(host_failure("os error 6"));
+        assert!(host_failure("Input/output error"));
+        assert!(host_failure("os error 5"));
+        assert!(!host_failure("the agent gave up"));
+
+        // No request at all is invalid; a quota-limited run says so too.
+        let (invalid, limited) = infra_verdict(&[]);
+        assert_eq!(
+            invalid.as_deref(),
+            Some("the agent made no frontier request")
+        );
+        assert!(!limited);
+        // Everything succeeded.
+        let (invalid, limited) = infra_verdict(&[200, 201]);
+        assert_eq!(invalid, None);
+        assert!(!limited);
+        // All refused for quota.
+        let (invalid, limited) = infra_verdict(&[429, 429]);
+        assert!(
+            invalid
+                .unwrap()
+                .starts_with("no frontier request succeeded")
+        );
+        assert!(limited);
+        // The final request failed.
+        let (invalid, limited) = infra_verdict(&[200, 500]);
+        assert_eq!(
+            invalid.as_deref(),
+            Some("the final frontier request failed with 500")
+        );
+        assert!(!limited);
+        // Rate-limited in between, but healthy overall.
+        let (invalid, limited) = infra_verdict(&[200, 429, 200]);
+        assert_eq!(invalid, None);
+        assert!(limited);
+    }
+
+    #[test]
+    fn expand_fills_every_template_slot() {
+        let v = Vars {
+            workspace: Path::new("/ws"),
+            operator_home: Path::new("/home/op"),
+            run_dir: Path::new("/run"),
+            proxy_url: "http://127.0.0.1:9",
+            objective: "the goal",
+            model: "m-1",
+            declass_bin: "/bin/declass",
+        };
+        assert_eq!(
+            expand(
+                "{objective} on {model} in {workspace} ({run_dir}); proxy {proxy_url}; \
+                 home {operator_home}; bin {declass_bin}",
+                &v
+            ),
+            "the goal on m-1 in /ws (/run); proxy http://127.0.0.1:9; home /home/op; \
+             bin /bin/declass"
+        );
+        // A placeholder nobody fills is left as it is.
+        assert_eq!(expand("{nope}", &v), "{nope}");
+    }
+
+    #[test]
+    fn the_seatbelt_profile_allows_the_run_and_refuses_the_rest() {
+        let p = sandbox_profile(&[], &[]);
+        assert!(
+            p.starts_with("(version 1)\n(allow default)\n(deny file-write*)\n"),
+            "{p}"
+        );
+        assert!(p.contains("(deny network-outbound)"), "{p}");
+        assert!(p.contains("(remote ip \"localhost:*\")"), "{p}");
+        assert!(p.contains("(remote unix-socket)"), "{p}");
+        assert!(p.contains("/private/tmp"), "{p}");
+        // Writable roots and allowed hosts open exactly those paths.
+        let ws = Path::new("/ws/run");
+        let hosts = vec!["example.test:443".to_owned(), "10.0.0.5".to_owned()];
+        let p = sandbox_profile(std::slice::from_ref(&ws), &hosts);
+        assert!(
+            p.contains("(allow file-write* (subpath \"/ws/run\"))"),
+            "{p}"
+        );
+        assert!(p.contains("(remote ip \"*:443\")"), "{p}");
+        // Seatbelt admits a host without a port by its whole text.
+        assert!(p.contains("(remote ip \"*:10.0.0.5\")"), "{p}");
+    }
+}
+
 /// Blocks until the lane's provider accepts a minimal request again (after a
 /// quota or rate limit), probing every five minutes, for at most `max_wait`.
 pub async fn wait_until_available(lane: &Lane, max_wait: Duration) -> bool {

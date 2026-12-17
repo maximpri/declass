@@ -2204,4 +2204,32 @@ mod acceptance_cli_tests {
             serde_json::from_value(serde_json::to_value(&new).unwrap()).unwrap();
         assert_eq!(roundtrip.checks, Some(Vec::new()));
     }
+
+    #[test]
+    fn plain_values_get_a_quoting_hint_and_run_ids_are_checked() {
+        let why = not_a_value("model", "gpt-x", false);
+        assert!(why.contains("gpt-x is not a TOML value"), "{why}");
+        assert!(
+            why.contains("declass config set model '\"gpt-x\"'"),
+            "{why}"
+        );
+        let project = not_a_value("model", "gpt-x", true);
+        assert!(project.contains("--project model"), "{project}");
+        // Bracketed, quoted or blank values get no quoting hint.
+        assert!(!not_a_value("k", "[a]", false).contains("needs its quotes"));
+        assert!(!not_a_value("k", "\"a\"", false).contains("needs its quotes"));
+        assert!(!not_a_value("k", "  ", false).contains("needs its quotes"));
+
+        assert_eq!(checked_run_id("run-2026").unwrap(), "run-2026");
+        assert!(checked_run_id("").is_err());
+        assert!(checked_run_id("..").is_err());
+        assert!(checked_run_id("a/b").is_err());
+        assert!(checked_run_id("a\\b").is_err());
+        assert!(checked_run_id("a\u{1}b").is_err());
+
+        assert_eq!(
+            audit_log_path(std::path::Path::new("/ws"), "run-1"),
+            std::path::PathBuf::from("/ws/.declass/audit/run-1.jsonl")
+        );
+    }
 }

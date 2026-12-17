@@ -1109,4 +1109,138 @@ mod tests {
             PlanAction::Task("Review the billing code")
         );
     }
+
+    #[test]
+    fn plan_action_reads_every_control_word() {
+        assert_eq!(plan_action(""), PlanAction::On);
+        assert_eq!(plan_action("on"), PlanAction::On);
+        assert_eq!(plan_action("off"), PlanAction::Off);
+        assert_eq!(plan_action("status"), PlanAction::Status);
+        assert_eq!(plan_action("edit"), PlanAction::Edit);
+        assert_eq!(plan_action("pause"), PlanAction::Pause);
+        assert_eq!(plan_action("review"), PlanAction::Review(None));
+        assert_eq!(plan_action("review r3"), PlanAction::Review(Some("r3")));
+        assert_eq!(plan_action("approve r3"), PlanAction::Approve("r3"));
+        assert_eq!(plan_action("resume r3"), PlanAction::Resume("r3"));
+        assert_eq!(
+            plan_action("revise more detail"),
+            PlanAction::Revise("more detail")
+        );
+        assert_eq!(plan_action("task do it"), PlanAction::Task("do it"));
+        assert!(matches!(plan_action("revise"), PlanAction::Invalid(_)));
+        assert!(matches!(plan_action("task"), PlanAction::Invalid(_)));
+        // Only the reading controls inspect without changing anything.
+        assert!(PlanAction::Status.inspect_only());
+        assert!(PlanAction::Review(None).inspect_only());
+        assert!(PlanAction::Invalid("x").inspect_only());
+        assert!(!PlanAction::On.inspect_only());
+        assert!(!PlanAction::Task("t").inspect_only());
+    }
+
+    fn sample_draft() -> Draft {
+        Draft {
+            title: "Ship it".into(),
+            objective: "Do the thing".into(),
+            scope: vec!["src/**".into()],
+            non_goals: Vec::new(),
+            assumptions: Vec::new(),
+            decisions: Vec::new(),
+            steps: vec![declass_agent::plans::Step {
+                // New steps and checks leave their ID empty; the host assigns it.
+                id: String::new(),
+                title: "First step".into(),
+                description: String::new(),
+                paths: vec!["src/main.rs".into()],
+                acceptance: Vec::new(),
+                checks: vec![declass_agent::plans::Check {
+                    id: String::new(),
+                    command: "cargo test".into(),
+                    description: String::new(),
+                }],
+            }],
+        }
+    }
+
+    #[test]
+    fn local_draft_restores_every_string_it_finds() {
+        let draft = sample_draft();
+        let out = local_draft(&draft, &|s: &str| format!("<{s}>"));
+        assert_eq!(out.title, "<Ship it>");
+        assert_eq!(out.objective, "<Do the thing>");
+        assert_eq!(out.scope, vec!["<src/**>".to_string()]);
+        assert_eq!(out.steps[0].title, "<First step>");
+        assert_eq!(out.steps[0].paths, vec!["<src/main.rs>".to_string()]);
+        assert_eq!(out.steps[0].checks[0].command, "<cargo test>");
+        // An identity view leaves the draft exactly as it was.
+        assert_eq!(local_draft(&draft, &|s: &str| s.to_string()), draft);
+    }
+
+    #[test]
+    fn describe_walks_the_store_lifecycle_and_identities_are_checked() {
+        let d = tempfile::tempdir().unwrap();
+        let run = d.path().canonicalize().unwrap();
+        // An empty run directory has no plan yet.
+        assert_eq!(
+            describe(&run).unwrap(),
+            "No saved plan yet. Use /plan <task>."
+        );
+        let mut store = load(&run).unwrap();
+        let rev = store.revise(None, sample_draft()).unwrap();
+        drop(store);
+        let text = describe(&run).unwrap();
+        assert!(text.contains("awaiting review"), "{text}");
+        assert!(text.contains(&rev.id), "{text}");
+
+        // Approving exactly the displayed content.
+        let mut store = load(&run).unwrap();
+        store.approve(&rev.id, &rev.digest).unwrap();
+        drop(store);
+        assert!(describe(&run).unwrap().contains("approved"));
+
+        // Implementing starts an execution; pausing records the reason.
+        let mut store = load(&run).unwrap();
+        store.implement(&rev.id, &rev.digest, 5).unwrap();
+        drop(store);
+        let text = describe(&run).unwrap();
+        assert!(text.contains("Implementing"), "{text}");
+        assert!(text.contains("0/1 steps"), "{text}");
+        assert!(text.contains("0/5 turns"), "{text}");
+
+        let mut store = load(&run).unwrap();
+        store.pause("because I said so").unwrap();
+        drop(store);
+        let text = describe(&run).unwrap();
+        assert!(text.contains("Paused"), "{text}");
+        assert!(text.contains("because I said so"), "{text}");
+
+        // Resuming makes the plan active again, with a prompt to continue.
+        let mut store = load(&run).unwrap();
+        store.resume(&rev.id, &rev.digest).unwrap();
+        drop(store);
+        assert!(active(&run).unwrap());
+        let p = prompt(&run).unwrap().expect("an active plan prompts");
+        assert!(p.contains("Continue the approved plan"), "{p}");
+        assert!(p.contains(&rev.id), "{p}");
+
+        // Cancelling ends the execution.
+        let mut store = load(&run).unwrap();
+        store.cancel().unwrap();
+        drop(store);
+        assert!(!active(&run).unwrap());
+        assert!(prompt(&run).unwrap().is_none());
+        assert!(describe(&run).unwrap().contains("Cancelled"));
+
+        // Identities are checked against the saved revision, exactly.
+        let store = load(&run).unwrap();
+        let id = checked_identity(&store, &rev.id).unwrap();
+        assert_eq!(id.revision, rev.id);
+        assert_eq!(id.digest, rev.digest);
+        validate_identity(&store, &id).unwrap();
+        assert!(checked_identity(&store, "r9").is_err());
+        let stale = PlanIdentity {
+            revision: rev.id.clone(),
+            digest: "0".repeat(64),
+        };
+        assert!(validate_identity(&store, &stale).is_err());
+    }
 }

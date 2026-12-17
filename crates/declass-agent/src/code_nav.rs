@@ -1296,6 +1296,165 @@ mod tests {
         assert_eq!(symbol_kind(12), "function");
         assert_eq!(symbol_kind(99), "symbol");
     }
+
+    #[test]
+    fn outside_names_the_last_three_path_components() {
+        assert_eq!(
+            outside(
+                Path::new("/x/y/z.rs"),
+                Position {
+                    line: 0,
+                    character: 0
+                }
+            ),
+            "[outside the repository] …/x/y/z.rs:1"
+        );
+        assert_eq!(
+            outside(
+                Path::new("/a/b/c/d/e.rs"),
+                Position {
+                    line: 4,
+                    character: 0
+                }
+            ),
+            "[outside the repository] …/c/d/e.rs:5"
+        );
+    }
+
+    #[test]
+    fn file_path_and_position_parse_their_lsp_shapes() {
+        assert_eq!(
+            file_path("file:///ws/a.rs"),
+            Some(PathBuf::from("/ws/a.rs"))
+        );
+        assert_eq!(file_path("not a uri"), None);
+        assert_eq!(file_path("http://host/a.rs"), None);
+        assert_eq!(
+            position(&json!({"line": 1, "character": 2})),
+            Some(Position {
+                line: 1,
+                character: 2
+            })
+        );
+        assert_eq!(position(&json!("x")), None);
+    }
+
+    #[test]
+    fn locations_reads_plain_and_target_links_and_dedups() {
+        let one = locations(&json!({"uri": "file:///ws/a.rs",
+            "range": {"start": {"line": 1, "character": 2}}}));
+        assert_eq!(
+            one,
+            vec![(
+                PathBuf::from("/ws/a.rs"),
+                Position {
+                    line: 1,
+                    character: 2
+                }
+            )]
+        );
+        // A plain Location and a LocationLink naming the same spot dedup to one.
+        let many = locations(&json!([
+            {"uri": "file:///ws/a.rs", "range": {"start": {"line": 1, "character": 2}}},
+            {"targetUri": "file:///ws/a.rs",
+             "targetSelectionRange": {"start": {"line": 1, "character": 2}}}
+        ]));
+        assert_eq!(
+            many,
+            vec![(
+                PathBuf::from("/ws/a.rs"),
+                Position {
+                    line: 1,
+                    character: 2
+                }
+            )]
+        );
+        assert!(locations(&json!(null)).is_empty());
+        assert!(locations(&json!("x")).is_empty());
+    }
+
+    #[test]
+    fn severity_name_maps_the_lsp_levels() {
+        assert_eq!(severity_name(Some(1)), "error");
+        assert_eq!(severity_name(Some(2)), "warning");
+        assert_eq!(severity_name(Some(3)), "info");
+        assert_eq!(severity_name(Some(4)), "hint");
+        assert_eq!(severity_name(None), "error");
+        assert_eq!(severity_name(Some(99)), "error");
+    }
+
+    #[test]
+    fn flatten_symbols_walks_children_and_defaults_missing_fields() {
+        let v = json!([
+            {"name": "main", "kind": 12, "detail": "fn main()",
+             "selectionRange": {"start": {"line": 0, "character": 3}},
+             "children": [
+                {"name": "inner", "kind": 12,
+                 "range": {"start": {"line": 1, "character": 0}}}
+             ]}
+        ]);
+        let mut out = Vec::new();
+        flatten_symbols(&v, 0, &mut out);
+        assert_eq!(
+            out,
+            vec![
+                (
+                    0,
+                    Position {
+                        line: 0,
+                        character: 3
+                    },
+                    "function",
+                    "main".to_string(),
+                    "fn main()".to_string()
+                ),
+                (
+                    1,
+                    Position {
+                        line: 1,
+                        character: 0
+                    },
+                    "function",
+                    "inner".to_string(),
+                    String::new()
+                ),
+            ]
+        );
+        // A symbol with no position falls back to 0,0 and no name to "".
+        let mut out2 = Vec::new();
+        flatten_symbols(&json!([{}]), 0, &mut out2);
+        assert_eq!(
+            out2,
+            vec![(
+                0,
+                Position {
+                    line: 0,
+                    character: 0
+                },
+                "symbol",
+                String::new(),
+                String::new()
+            )]
+        );
+    }
+
+    #[test]
+    fn line_col_requires_both_coordinates() {
+        let empty = Map::new();
+        assert!(
+            line_col(&empty, "x")
+                .unwrap_err()
+                .contains("`line` is required")
+        );
+        let only_line = json!({"line": 1}).as_object().unwrap().clone();
+        assert!(
+            line_col(&only_line, "x")
+                .unwrap_err()
+                .contains("`column` is required")
+        );
+        let both = json!({"line": 1, "column": 1}).as_object().unwrap().clone();
+        assert!(line_col(&both, "abc").is_ok());
+    }
 }
 
 #[cfg(test)]
@@ -1554,6 +1713,130 @@ mod tool_tests {
         .await
         .unwrap();
         assert!(ok.contains("2 edit(s) in 2 file(s)"), "{ok}");
+    }
+
+    #[tokio::test]
+    async fn definition_and_hover_answer_from_the_language_server() {
+        let f = fixture(MockOptions::default());
+        // `helper` is called in main.rs and defined in util.rs.
+        let def = call(
+            &f,
+            "code_nav",
+            json!({"op": "definition", "path": "src/main.rs", "line": 2, "column": 19}),
+        )
+        .await
+        .unwrap();
+        assert!(def.contains("src/util.rs:1:8"), "{def}");
+        assert!(def.contains("pub fn helper"), "{def}");
+
+        let hover = call(
+            &f,
+            "code_nav",
+            json!({"op": "hover", "path": "src/main.rs", "line": 2, "column": 19}),
+        )
+        .await
+        .unwrap();
+        assert!(hover.contains("declared in src/util.rs"), "{hover}");
+        assert!(hover.contains("pub fn helper"), "{hover}");
+    }
+
+    #[tokio::test]
+    async fn workspace_symbols_lists_matching_declarations() {
+        let f = fixture(MockOptions::default());
+        let out = call(
+            &f,
+            "code_nav",
+            json!({"op": "workspace_symbols", "path": "src/main.rs", "query": "helper"}),
+        )
+        .await
+        .unwrap();
+        assert!(out.contains("helper"), "{out}");
+        assert!(out.contains("src/util.rs"), "{out}");
+
+        // A query that matches nothing.
+        let none = call(
+            &f,
+            "code_nav",
+            json!({"op": "workspace_symbols", "path": "src/main.rs", "query": "zzz-nothing"}),
+        )
+        .await
+        .unwrap();
+        assert!(none.contains("no matching symbols"), "{none}");
+    }
+
+    #[tokio::test]
+    async fn the_diagnostics_op_answers_for_a_file() {
+        let f = fixture(MockOptions::default());
+        let out = call(
+            &f,
+            "code_nav",
+            json!({"op": "diagnostics", "path": "src/main.rs"}),
+        )
+        .await
+        .unwrap();
+        // The mock publishes nothing for valid code, so this reports that none
+        // arrived; either way the op answers rather than failing.
+        assert!(
+            out.contains("diagnostics") || out.contains("none reported"),
+            "{out}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_diagnostics_op_formats_errors_warnings_and_the_cap() {
+        let f = fixture(MockOptions::default());
+        // The mock turns every ERROR/WARN marker in an open file into a
+        // diagnostic; this file carries one of each.
+        std::fs::write(
+            f.ws.join("src/noisy.rs"),
+            "fn a() {\n    // ERROR here\n    // WARN here\n}\n",
+        )
+        .unwrap();
+        let out = call(
+            &f,
+            "code_nav",
+            json!({"op": "diagnostics", "path": "src/noisy.rs"}),
+        )
+        .await
+        .unwrap();
+        assert!(out.contains("1 error(s), 1 warning(s)"), "{out}");
+        assert!(
+            out.contains("src/noisy.rs:2:8 error: ERROR marker here"),
+            "{out}"
+        );
+        assert!(
+            out.contains("src/noisy.rs:3:8 warning: WARN marker here"),
+            "{out}"
+        );
+        // The source is named and only the message's first line is shown.
+        assert!(out.contains(" [mock]"), "{out}");
+        assert!(!out.contains("second line of the message"), "{out}");
+
+        // Past the cap the rest are counted, not shown.
+        let many: String = (0..12).map(|i| format!("// ERROR {i}\n")).collect();
+        std::fs::write(f.ws.join("src/loud.rs"), &many).unwrap();
+        let out = call(
+            &f,
+            "code_nav",
+            json!({"op": "diagnostics", "path": "src/loud.rs"}),
+        )
+        .await
+        .unwrap();
+        assert!(out.contains("12 error(s), 0 warning(s)"), "{out}");
+        assert!(out.contains("[2 more not shown]"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn an_unknown_op_is_refused() {
+        let f = fixture(MockOptions::default());
+        let err = call(
+            &f,
+            "code_nav",
+            json!({"op": "bogus", "path": "src/main.rs"}),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("unknown op"), "{err}");
     }
 }
 
