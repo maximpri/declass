@@ -1,7 +1,11 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 # Changelog
 
-## Unreleased
+## 0.5.0 — 2026-12-17
+
+Setup finds local servers more completely and asks for their keys less often, and
+the project gate and the unsigned release candidates now run on GitHub-hosted
+runners.
 
 ### Setup
 
@@ -19,6 +23,18 @@
   Other services answer there too, such as macOS's AirPlay receiver on port 5000.
 - Return an unreachable address to its field for correction. A server that lists no models
   can still use a typed model name. Show messages under the input field.
+
+### CI and releases
+
+- Run the project gate (`./cicd.sh check`) on GitHub-hosted runners for every push to
+  main and every pull request, on Linux and macOS.
+- Build unsigned release candidates for all four supported targets on GitHub-hosted
+  runners when a `v*` tag is pushed, and attach them to the GitHub release with the
+  changelog notes. Signing stays a local step with the owner key (`tools/release.sh`).
+
+### Maintenance
+
+- Replace the yanked `serde` and `pin-project-lite` versions in the lockfile.
 
 ## 0.4.1 — 2026-12-12
 
