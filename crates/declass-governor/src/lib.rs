@@ -675,6 +675,10 @@ mod tests {
     #[test]
     fn above_the_tree_limit_the_largest_process_is_killed() {
         // Two hogs, 200 and 120 MiB, under a 250 MiB tree limit: only the larger goes.
+        // The larger starts a second before the smaller. Both grow at the same
+        // rate and would tie near the crossing, leaving the first survey over
+        // the limit to pick either by tick; staggered, the larger is fully
+        // resident — and plainly the larger — when the limit is crossed.
         let exe = std::env::current_exe().unwrap();
         let run = |mb: usize| {
             format!(
@@ -684,13 +688,13 @@ mod tests {
         };
         let mut root = Command::new("/bin/sh")
             .arg("-c")
-            .arg(format!("{} & {} & wait", run(200), run(120)))
+            .arg(format!("{} & sleep 1; {} & wait", run(200), run(120)))
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
         let g = quick(root.id(), limits(10_000, 250), None);
-        // Both allocate within a second; the governor surveys every 50 ms.
+        // The stagger and both allocations fit well inside the wait.
         std::thread::sleep(Duration::from_secs(3));
         let _ = root.kill();
         let _ = root.wait();
