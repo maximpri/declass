@@ -54,11 +54,20 @@ jobs:
         with:
           tool: cargo-deny
 
+      - uses: Swatinem/rust-cache@v2
+
       - name: Build the unsigned candidate
-        run: >-
-          ./cicd.sh build
-          --targets "${{ matrix.target }}"
-          --out "$RUNNER_TEMP/dist"
+        run: |
+          target="${{ matrix.target }}"
+          out="$RUNNER_TEMP/dist"
+          if ! ./cicd.sh build --targets "$target" --out "$out"; then
+            echo "== the build or its gate failed; the logs follow =="
+            for log in "$RUNNER_TEMP"/dist/logs/*.log; do
+              echo "--- $log"
+              tail -n 120 "$log" || true
+            done
+            exit 1
+          fi
 
       - name: Collect the artifacts
         run: |
@@ -72,6 +81,16 @@ jobs:
             ${{ runner.temp }}/dist/declass-*-source.tar.gz
             ${{ runner.temp }}/dist/assets/**
           if-no-files-found: error
+
+      # A failed candidate keeps its logs: the gate writes every step's
+      # output to dist/logs, which is otherwise lost with the job.
+      - name: Keep the build logs even on failure
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: candidate-logs-${{ matrix.target }}
+          path: ${{ runner.temp }}/dist/logs/**
+          if-no-files-found: ignore
 
   publish:
     name: publish
