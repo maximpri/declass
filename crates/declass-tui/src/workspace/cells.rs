@@ -1181,3 +1181,239 @@ fn starts_alike(shown: &str, said: &str) -> bool {
     let squash = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
     squash(shown).starts_with(&squash(said))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use declass_agent::run::Terminal;
+    use declass_agent::transcript::Entry;
+    use declass_boundary::model::{Item, ToolCall};
+    use declass_boundary::view::ViewClass;
+
+    #[test]
+    fn entry_masked_notes_the_shortened_results() {
+        let mut c = Cells::new(false);
+        c.entry(&Entry::Masked {
+            items: 3,
+            tokens_before: 1000,
+            tokens_after: 400,
+            positions: vec![0, 1, 2],
+        });
+        assert_eq!(c.list.len(), 1);
+        assert_eq!(c.list[0].kind, Kind::Note);
+        assert!(matches!(
+            &c.list[0].body,
+            Body::Lines(l) if l.iter().any(|s| s.contains("3 old tool result(s) shortened"))
+        ));
+    }
+
+    #[test]
+    fn entry_compacted_notes_the_condensation() {
+        let mut c = Cells::new(false);
+        c.entry(&Entry::Compacted {
+            head: 2,
+            upto: 5,
+            text: "summary".into(),
+            tokens_before: 900,
+            tokens_after: 300,
+            local_seconds: 1.5,
+        });
+        assert_eq!(c.list.len(), 1);
+        assert_eq!(c.list[0].kind, Kind::Note);
+        assert!(matches!(
+            &c.list[0].body,
+            Body::Lines(l) if l.iter().any(|s| s.contains("3 earlier item(s) condensed"))
+        ));
+    }
+
+    #[test]
+    fn entry_interrupted_without_a_tracked_call_warns() {
+        let mut c = Cells::new(false);
+        c.entry(&Entry::Interrupted {
+            call_id: "absent".into(),
+            tool: "bash".into(),
+        });
+        assert_eq!(c.list.len(), 1);
+        assert_eq!(c.list[0].kind, Kind::Warn);
+        assert!(c.list[0].title.contains("stopped"));
+    }
+
+    #[test]
+    fn entry_shown_computes_a_tag_for_every_view_class() {
+        // With no tracked call the class match still runs; nothing is pushed.
+        for class in [
+            ViewClass::Raw,
+            ViewClass::Tokenized,
+            ViewClass::HandleSummary,
+            ViewClass::LocalAnswer,
+            ViewClass::BulkyHandle,
+            ViewClass::Protected,
+        ] {
+            let mut c = Cells::new(false);
+            c.entry(&Entry::Shown {
+                call_id: "absent".into(),
+                class,
+            });
+            assert!(c.list.is_empty(), "{class:?} pushed a cell");
+        }
+    }
+
+    #[test]
+    fn entry_ignores_entries_it_does_not_render() {
+        let mut c = Cells::new(false);
+        c.entry(&Entry::RequestReserved);
+        assert!(c.list.is_empty());
+    }
+
+    fn tool_call(id: &str, name: &str) -> ToolCall {
+        ToolCall {
+            id: id.into(),
+            name: name.into(),
+            arguments: Default::default(),
+            raw_arguments: "{}".into(),
+        }
+    }
+
+    fn assistant(text: &str, calls: Vec<ToolCall>) -> Entry {
+        Entry::Item {
+            item: Item::Assistant {
+                text: text.into(),
+                reasoning: None,
+                tool_calls: calls,
+                replay: None,
+            },
+        }
+    }
+
+    #[test]
+    fn entry_assistant_pushes_a_reply_cell_and_tracks_its_calls() {
+        let mut c = Cells::new(false);
+        c.entry(&assistant("I will run bash", vec![tool_call("c1", "bash")]));
+        assert_eq!(c.list.len(), 2);
+        assert_eq!(c.list[0].kind, Kind::Declass);
+        assert!(matches!(
+            &c.list[0].body,
+            Body::Markdown(m) if m.contains("run bash")
+        ));
+    }
+
+    #[test]
+    fn entry_tool_result_attaches_to_its_call_and_flags_failure() {
+        let mut c = Cells::new(false);
+        c.entry(&assistant(
+            "running",
+            vec![tool_call("c1", "bash"), tool_call("c2", "read")],
+        ));
+        c.entry(&Entry::Item {
+            item: Item::ToolResult {
+                call_id: "c1".into(),
+                content: "error: boom".into(),
+            },
+        });
+        assert_eq!(c.list[1].state, State::Failed);
+        c.entry(&Entry::Item {
+            item: Item::ToolResult {
+                call_id: "c2".into(),
+                content: "file contents".into(),
+            },
+        });
+        assert_eq!(c.list[2].state, State::Ok);
+        assert!(c.list[2].result.iter().any(|l| l.contains("file contents")));
+    }
+
+    #[test]
+    fn entry_shown_tags_the_tracked_call() {
+        let mut c = Cells::new(false);
+        c.entry(&assistant("running", vec![tool_call("c1", "bash")]));
+        c.entry(&Entry::Shown {
+            call_id: "c1".into(),
+            class: ViewClass::Tokenized,
+        });
+        assert!(c.list[1].tags.iter().any(|t| t.contains("placeholders")));
+    }
+
+    #[test]
+    fn entry_usage_with_interventions_pushes_a_held_cell() {
+        let mut c = Cells::new(false);
+        c.entry(&Entry::Usage {
+            turn: 1,
+            usage: Default::default(),
+            interventions: vec!["a secret was withheld".into()],
+        });
+        assert_eq!(c.list.len(), 1);
+        assert_eq!(c.list[0].kind, Kind::Held);
+        assert!(c.list[0].detail.contains("request 1"));
+    }
+
+    #[test]
+    fn entry_steered_pushes_a_steering_cell() {
+        let mut c = Cells::new(false);
+        c.entry(&Entry::Steered {
+            exchange: 1,
+            after_request: 2,
+            messages: vec!["please stop".into()],
+        });
+        assert_eq!(c.list.len(), 1);
+        assert_eq!(c.list[0].kind, Kind::Steer);
+        assert!(c.list[0].detail.contains("after request 2"));
+        assert!(matches!(
+            &c.list[0].body,
+            Body::Lines(l) if l.iter().any(|s| s.contains("please stop"))
+        ));
+    }
+
+    #[test]
+    fn entry_subagent_lifecycle_tracks_the_child_state() {
+        let mut c = Cells::new(false);
+        c.entry(&Entry::SubagentStart {
+            child: "a1".into(),
+            call_id: "c1".into(),
+            mode: "write".into(),
+            task: "do the thing".into(),
+            paths: vec![],
+            journal_next: 0,
+        });
+        assert_eq!(c.list.len(), 1);
+        assert_eq!(c.list[0].kind, Kind::Tool);
+        assert_eq!(c.list[0].state, State::Live);
+        assert!(c.list[0].title.contains("sub-agent a1"));
+        c.entry(&Entry::SubagentEnd {
+            child: "a1".into(),
+            call_id: "c1".into(),
+            terminal: Terminal::Completed {
+                summary: "done".into(),
+            },
+            requests: 3,
+            seconds: 1.0,
+            written: vec![],
+            journal_end: 0,
+        });
+        assert_eq!(c.list[0].state, State::Ok);
+        assert!(c.list[0].tags.iter().any(|t| t.contains("completed")));
+    }
+
+    #[test]
+    fn entry_subagent_end_marks_a_failed_child() {
+        let mut c = Cells::new(false);
+        c.entry(&Entry::SubagentStart {
+            child: "a1".into(),
+            call_id: "c1".into(),
+            mode: "read".into(),
+            task: "look".into(),
+            paths: vec![],
+            journal_next: 0,
+        });
+        c.entry(&Entry::SubagentEnd {
+            child: "a1".into(),
+            call_id: "c1".into(),
+            terminal: Terminal::Failed {
+                reason: "boom".into(),
+            },
+            requests: 1,
+            seconds: 0.5,
+            written: vec![],
+            journal_end: 0,
+        });
+        assert_eq!(c.list[0].state, State::Failed);
+    }
+}

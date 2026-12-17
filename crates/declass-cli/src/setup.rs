@@ -1031,4 +1031,114 @@ mod tests {
         );
         assert_eq!(local_key_env("jan"), Some("JAN_API_KEY"));
     }
+
+    #[test]
+    fn model_scores_rank_the_names_setup_offers() {
+        // "coder" also contains "code": both count.
+        assert_eq!(model_score("gpt-6.1-coder"), 70);
+        assert_eq!(model_score("Sonnet-PREVIEW"), -4);
+        assert_eq!(model_score("flash-latest"), 13);
+        assert_eq!(model_score("qwen4-35b-a3b"), 0);
+        assert_eq!(model_score("experimental-devstral"), 10);
+        let ids = vec![
+            "plain".to_owned(),
+            "claude-sonnet-4".to_owned(),
+            "gpt-6.1-coder".to_owned(),
+        ];
+        assert_eq!(suggested(&ids), 2);
+        assert_eq!(suggested(&[]), 0);
+    }
+
+    #[test]
+    fn small_helpers_format_what_setup_prints() {
+        // Environment presence, without touching the environment.
+        assert!(key_present("PATH"));
+        assert!(!key_present("DECLASS_SETUP_TEST_DEFINITELY_UNSET"));
+        // SearXNG settings carry the secret and the JSON format.
+        let s = searxng_settings("s3cret");
+        assert!(s.contains("secret_key: \"s3cret\""), "{s}");
+        assert!(s.contains("- json"), "{s}");
+        assert!(s.contains("limiter: false"), "{s}");
+        // Idle runtimes get their start hint.
+        let hints = idle_hints(&["ollama", "lm-studio"]);
+        assert_eq!(hints.len(), 2);
+        for h in &hints {
+            assert!(
+                h.contains("is running, but its server is not answering"),
+                "{h}"
+            );
+        }
+        // Preset ports: the environment or the defaults, never empty.
+        assert!(!bootstrap_ports().is_empty());
+        // describe() names backend, URL and what it serves.
+        let server = Server {
+            base_url: "http://127.0.0.1:11434/v1".into(),
+            backend: Some("Ollama"),
+            models: vec!["qwen3".into(), "llama3".into()],
+            api_key_env: None,
+            needs_key: false,
+        };
+        assert_eq!(
+            describe(&server),
+            "Ollama at http://127.0.0.1:11434/v1: qwen3, llama3"
+        );
+        let keyed = Server {
+            needs_key: true,
+            ..server.clone()
+        };
+        assert!(
+            describe(&keyed).ends_with("needs an API key (`declass setup` asks for it)"),
+            "{}",
+            describe(&keyed)
+        );
+        let bare = Server {
+            backend: None,
+            models: vec![],
+            ..server
+        };
+        assert_eq!(
+            describe(&bare),
+            "OpenAI-compatible server at http://127.0.0.1:11434/v1: no models listed"
+        );
+        // The commands setup prints quote their values as JSON strings.
+        let c = set_commands("http://127.0.0.1:11434/v1", "qwen3", Some("MY_KEY"));
+        assert!(
+            c.contains(
+                "declass config set local.base_url '\"http://127.0.0.1:11434/v1\"' --confirm"
+            ),
+            "{c}"
+        );
+        assert!(
+            c.contains("declass config set local.model '\"qwen3\"'"),
+            "{c}"
+        );
+        assert!(
+            c.contains("declass config set local.api_key_env '\"MY_KEY\"'"),
+            "{c}"
+        );
+        let c = set_commands("http://a'b", "m", None);
+        assert!(!c.contains("api_key_env"), "{c}");
+        // A single quote inside a value is shell-escaped.
+        assert!(c.contains(r"a'\''b"), "{c}");
+    }
+
+    #[test]
+    fn a_frontier_run_is_refused_before_anything_is_probed() {
+        let dir = tempfile::tempdir().unwrap();
+        let owner = dir.path().join("owner.toml");
+        std::fs::write(&owner, "").unwrap();
+        let cfg = Config::load(&owner, None).unwrap();
+        // Nothing chosen: no local model, and a frontier run is refused.
+        assert!(!local_chosen(&cfg).unwrap());
+        let e = require_frontier(&cfg, None, None).unwrap_err().to_string();
+        assert!(e.contains("--mode local-only"), "{e}");
+        // A local endpoint makes local_chosen true.
+        std::fs::write(
+            &owner,
+            "[local]\nbase_url = \"http://127.0.0.1:11434/v1\"\nmodel = \"m\"\n",
+        )
+        .unwrap();
+        let cfg = Config::load(&owner, None).unwrap();
+        assert!(local_chosen(&cfg).unwrap());
+    }
 }

@@ -1052,6 +1052,103 @@ mod tests {
         }
     }
 
+    /// Build one IFD entry: tag, type, count, and a four-byte value field.
+    fn tiff_entry(tag: u16, type_: u16, count: u32, value: [u8; 4]) -> Vec<u8> {
+        let mut entry = Vec::new();
+        entry.extend_from_slice(&tag.to_le_bytes());
+        entry.extend_from_slice(&type_.to_le_bytes());
+        entry.extend_from_slice(&count.to_le_bytes());
+        entry.extend_from_slice(&value);
+        entry
+    }
+
+    /// Assemble a little-endian TIFF around the given entries.
+    fn tiff_from(entries: &[Vec<u8>]) -> Vec<u8> {
+        let mut out = b"II\x2a\0\x08\0\0\0".to_vec();
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        for entry in entries {
+            out.extend_from_slice(entry);
+        }
+        out.extend_from_slice(&0_u32.to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn tiff_reads_the_sample_layout_and_refuses_unsupported_ones() {
+        let width = tiff_entry(256, 4, 1, 2_u32.to_le_bytes());
+        let height = tiff_entry(257, 4, 1, 1_u32.to_le_bytes());
+        let bits = tiff_entry(258, 3, 1, [8, 0, 0, 0]);
+        let samples = tiff_entry(277, 3, 1, [3, 0, 0, 0]);
+        assert_eq!(
+            tiff_dimensions(&tiff_from(&[
+                width.clone(),
+                height.clone(),
+                bits.clone(),
+                samples.clone()
+            ]))
+            .unwrap(),
+            (2, 1)
+        );
+        // A bit depth outside {1,2,4,8,16} is refused.
+        let odd_bits = tiff_entry(258, 3, 1, [3, 0, 0, 0]);
+        assert!(
+            tiff_dimensions(&tiff_from(&[
+                width.clone(),
+                height.clone(),
+                odd_bits,
+                samples.clone()
+            ]))
+            .is_err()
+        );
+        // BitsPerSample must be SHORT (type 3).
+        let long_bits = tiff_entry(258, 4, 1, [8, 0, 0, 0]);
+        assert!(
+            tiff_dimensions(&tiff_from(&[
+                width.clone(),
+                height.clone(),
+                long_bits,
+                samples.clone()
+            ]))
+            .is_err()
+        );
+        // More than four samples per pixel is refused.
+        let many_samples = tiff_entry(277, 3, 1, [5, 0, 0, 0]);
+        assert!(tiff_dimensions(&tiff_from(&[width, height, bits, many_samples])).is_err());
+    }
+
+    #[test]
+    fn tiff_refuses_duplicate_and_missing_dimensions() {
+        let width = tiff_entry(256, 4, 1, 2_u32.to_le_bytes());
+        let height = tiff_entry(257, 4, 1, 1_u32.to_le_bytes());
+        // Two width entries are a duplicate.
+        assert!(
+            tiff_dimensions(&tiff_from(&[width.clone(), width.clone(), height.clone()])).is_err()
+        );
+        // A missing width or height is refused.
+        assert!(tiff_dimensions(&tiff_from(std::slice::from_ref(&height))).is_err());
+        assert!(tiff_dimensions(&tiff_from(std::slice::from_ref(&width))).is_err());
+        // A dimension of an unexpected type is refused.
+        let odd = tiff_entry(256, 5, 1, 2_u32.to_le_bytes());
+        assert!(tiff_dimensions(&tiff_from(&[odd, height])).is_err());
+    }
+
+    #[test]
+    fn content_debug_reports_lengths_not_the_copied_bytes() {
+        let text = format!("{:?}", Content::Text("hunter2".to_string()));
+        assert!(text.contains("bytes: 7"), "{text}");
+        assert!(!text.contains("hunter2"), "{text}");
+        let image = format!(
+            "{:?}",
+            Content::Image {
+                bytes: vec![0xde, 0xad, 0xbe, 0xef],
+                media_type: "image/png".to_string(),
+            }
+        );
+        assert!(image.contains("image/png"), "{image}");
+        assert!(image.contains("bytes: 4"), "{image}");
+        assert!(!image.contains("dead"), "{image}");
+    }
+
     #[test]
     fn bounded_runner_handles_binary_output_failure_and_timeout_without_clipboard() {
         // These fixed mock helpers never call clipboard programs or inspect user data.

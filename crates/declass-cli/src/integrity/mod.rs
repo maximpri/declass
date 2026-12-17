@@ -1762,4 +1762,49 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn state_of_summarises_the_differences() {
+        assert_eq!(state_of(vec![], true), State::Pinned);
+        assert_eq!(state_of(vec![], false), State::Unpinned);
+        assert_eq!(
+            state_of(
+                vec![
+                    ("argv".into(), "/old/bin".into()),
+                    ("env".into(), "PATH=x".into())
+                ],
+                true
+            ),
+            State::Changed("argv; env".into(), "/old/bin; PATH=x".into())
+        );
+    }
+
+    #[test]
+    fn listed_joins_names_and_detail_describes_states() {
+        assert_eq!(listed(&[]), "none");
+        assert_eq!(listed(&["a".into(), "b".into()]), "a, b");
+        assert_eq!(
+            detail(&State::Changed("p".into(), "n".into())),
+            "pinned p, now n"
+        );
+        assert_eq!(detail(&State::Unreadable("boom".into())), "boom");
+        assert_eq!(detail(&State::Pinned), "");
+        assert_eq!(
+            describe(&State::Changed("p".into(), "n".into()), "the lock"),
+            "differs from the lock (pinned p, now n)"
+        );
+        assert_eq!(
+            describe(&State::Unreadable("boom".into()), "the lock"),
+            "cannot be checked against the lock: boom"
+        );
+        assert_eq!(
+            describe(&State::Unpinned, "the lock"),
+            "is not pinned in the lock"
+        );
+        assert_eq!(
+            describe(&State::LockInvalid, "the lock"),
+            "cannot be checked: the lock cannot be used"
+        );
+        assert_eq!(describe(&State::Pinned, "the lock"), "matches the lock");
+    }
 }

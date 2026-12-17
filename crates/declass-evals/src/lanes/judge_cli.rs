@@ -389,4 +389,46 @@ mod tests {
         );
         assert!(parse_json_answer("I think it is fine.").is_err());
     }
+
+    #[tokio::test]
+    async fn the_cli_judges_run_through_isolated_processes() {
+        // The version line is the program's first --version line.
+        assert_eq!(cli_version("echo").as_deref(), Some("--version"));
+        assert!(cli_version("definitely-not-a-program-xyz").is_none());
+        // An isolated directory is created empty and can be removed again.
+        let dir = isolated_dir().unwrap();
+        assert!(dir.is_dir());
+        assert!(std::fs::read_dir(&dir).unwrap().next().is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+        // run() feeds stdin and returns stdout.
+        let out = run(tokio::process::Command::new("/bin/cat"), "hello")
+            .await
+            .unwrap();
+        assert_eq!(out, b"hello");
+        // A failing command reports its exit and the stderr tail.
+        let mut cmd = tokio::process::Command::new("/bin/sh");
+        cmd.args(["-c", "echo boom >&2; exit 3"]);
+        let e = run(cmd, "").await.unwrap_err().to_string();
+        assert!(e.contains("judge CLI failed"), "{e}");
+        // A program that cannot start is an error too.
+        let e = run(
+            tokio::process::Command::new("definitely-not-a-program-xyz"),
+            "",
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("starting the judge CLI"), "{e}");
+    }
+
+    #[test]
+    fn judge_prompts_carry_the_rubric_and_the_schema() {
+        let p = prompt_text("the objective", "diff --git a/x b/x");
+        assert!(p.contains("the objective"), "{p}");
+        assert!(p.contains("diff --git a/x b/x"), "{p}");
+        let schema = scores_schema();
+        assert!(schema.is_object());
+        assert!(schema.to_string().contains("correctness_risk"), "{schema}");
+        assert!(!RUBRIC.is_empty());
+    }
 }

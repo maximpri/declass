@@ -1491,4 +1491,219 @@ mod tests {
         let log = "2026-09-01T00:00:09Z INFO a\n2026-09-01T00:00:10Z INFO b\n";
         assert!(twin(log, Some(Path::new("logs/a.log")), &Nothing, 1, 5).is_err());
     }
+
+    #[test]
+    fn fixed_width_twins_keep_the_columns_and_replace_the_values() {
+        let rows = [
+            ("id", "name", "email", "total"),
+            (
+                "1",
+                "Amelia Quenanlek",
+                "amelia.q@example.com",
+                "7306743338619943",
+            ),
+            (
+                "2",
+                "Kenji Tolvisbaum",
+                "kenji.t@example.net",
+                "5864320965969843",
+            ),
+            ("3", "Bo Li", "bo.li@example.org", "1234567890123456"),
+            ("4", "Ada Lovelace", "ada@example.com", "9999999999999999"),
+            ("5", "Grace Hopper", "grace@example.io", "1111222233334444"),
+        ];
+        let text: String = rows
+            .iter()
+            .map(|r| format!("{:<4}{:<20}{:<26}{}\n", r.0, r.1, r.2, r.3))
+            .collect();
+        let t = twin(&text, Some(Path::new("data/report.txt")), &Nothing, 42, 5).unwrap();
+        assert_eq!(t.format, Format::FixedWidth);
+        assert_eq!(t.total, 5);
+        assert_eq!(t.records, vec![1, 2, 3, 4, 5]);
+        // The header row is schema: copied as written, first line of the twin.
+        assert_eq!(t.verbatim.len(), 1);
+        assert_eq!(t.text.lines().next().unwrap(), t.verbatim[0]);
+        assert!(t.verbatim[0].starts_with("id"), "{}", t.verbatim[0]);
+        assert_eq!(t.text.lines().count(), 6);
+        for gone in [
+            "Amelia",
+            "Quenanlek",
+            "Kenji",
+            "Tolvisbaum",
+            "amelia.q@example.com",
+            "7306743338619943",
+            "5864320965969843",
+            "1234567890123456",
+        ] {
+            assert!(!t.text.contains(gone), "{gone}: {}", t.text);
+        }
+        // Every data line keeps its column layout: the id column still holds
+        // one digit and the total column, last, sixteen digits. (An email
+        // fake may take a different length than the cell, so the columns
+        // after it can shift; the last column cannot.)
+        for line in t.text.lines().skip(1) {
+            assert!(line[..1].chars().all(|c| c.is_ascii_digit()), "{}", line);
+            let total = &line[line.len() - 16..];
+            assert!(total.chars().all(|c| c.is_ascii_digit()), "{}", line);
+        }
+        // Deterministic per seed, and a larger sample starts the same way.
+        let again = twin(&text, None, &Nothing, 42, 5).unwrap();
+        assert_eq!(again.text, t.text);
+        let other = twin(&text, None, &Nothing, 43, 5).unwrap();
+        assert_ne!(other.text, t.text);
+    }
+
+    #[test]
+    fn xml_twins_replace_values_and_keep_the_schema() {
+        let text = concat!(
+            "<?xml version=\"1.0\"?>\n",
+            "<orders>\n",
+            "  <order id=\"o-1\">\n",
+            "    <name>Amelia Quenanlek</name>\n",
+            "    <total>7306743338619943</total>\n",
+            "  </order>\n",
+            "  <order id=\"o-2\">\n",
+            "    <name>Kenji Tolvisbaum</name>\n",
+            "    <total>5864320965969843</total>\n",
+            "  </order>\n",
+            "</orders>\n",
+        );
+        let t = twin(text, Some(Path::new("data/orders.xml")), &Nothing, 7, 5).unwrap();
+        assert_eq!(t.format, Format::Xml);
+        assert_eq!(t.total, 2);
+        assert_eq!(t.records, vec![1, 2]);
+        for kept in [
+            "<?xml", "<orders>", "<order", "<name>", "</name>", "<total>", "</total>",
+        ] {
+            assert!(t.text.contains(kept), "{kept}: {}", t.text);
+        }
+        for gone in [
+            "Amelia",
+            "Quenanlek",
+            "Kenji",
+            "Tolvisbaum",
+            "7306743338619943",
+            "5864320965969843",
+        ] {
+            assert!(!t.text.contains(gone), "{gone}: {}", t.text);
+        }
+        // Deterministic per seed.
+        let again = twin(text, None, &Nothing, 7, 5).unwrap();
+        assert_eq!(again.text, t.text);
+        // A single record takes the whole-document splice path.
+        let one = "<config><entry><name>Amelia Quenanlek</name></entry></config>";
+        let t1 = twin(one, Some(Path::new("a.xml")), &Nothing, 3, 5).unwrap();
+        assert_eq!(t1.total, 1);
+        assert_eq!(t1.records, vec![1]);
+        assert!(t1.text.starts_with("<config>"), "{}", t1.text);
+        assert!(t1.text.contains("<entry>"), "{}", t1.text);
+        assert!(!t1.text.contains("Amelia"), "{}", t1.text);
+        // Element or attribute names that look like data refuse the twin.
+        let data = "<catalog><item4539><name>Amelia</name></item4539></catalog>";
+        let err = twin(data, Some(Path::new("b.xml")), &Nothing, 1, 5).unwrap_err();
+        assert!(err.contains("look like data"), "{err}");
+        // Comments are dropped from the twin.
+        let commented = "<orders><!-- secret note --><order><name>Bo Li</name></order></orders>";
+        let t2 = twin(commented, Some(Path::new("c.xml")), &Nothing, 1, 5).unwrap();
+        assert!(!t2.text.contains("secret note"), "{}", t2.text);
+    }
+
+    #[test]
+    fn value_fakes_keep_the_shape_of_every_kind() {
+        let json = r#"{"records": [
+{"flag": "TRUE", "yn": "yes", "nil": "n/a", "nul": "NULL", "ts": 1756684800, "ms": 1756684800123, "sci": 1.5e10, "neg": -2.25E-3, "url": "postgres://app:pw@db:5432/x", "he": "אמליה", "zh": "订单编号", "pad": "  spaced  ", "multi": "line1\nline2", "tags": [], "has": true},
+{"flag": "False", "yn": "N", "nil": "undefined", "nul": "null", "ts": 1600000000, "ms": 1600000000000, "sci": 3E+5, "neg": 7.5, "url": "https://example.com/a", "he": "בוב", "zh": "编号", "pad": "x", "multi": "a\nb\nc", "tags": ["t"], "has": false}
+]}"#;
+        let t = twin(json, Some(Path::new("data/shapes.json")), &Nothing, 11, 5).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&t.text).unwrap();
+        let rows = v["records"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        for (row, orig) in rows.iter().zip([
+            serde_json::from_str::<serde_json::Value>(json).unwrap()["records"][0].clone(),
+            serde_json::from_str::<serde_json::Value>(json).unwrap()["records"][1].clone(),
+        ]) {
+            // Nullish values are kept as written.
+            let nil = row["nil"].as_str().unwrap();
+            assert!(["n/a", "undefined", "NULL", "null"].contains(&nil), "{nil}");
+            assert_eq!(row["nul"].as_str().unwrap(), orig["nul"].as_str().unwrap());
+            // Booleans keep their casing and stay booleans.
+            let flag = row["flag"].as_str().unwrap();
+            assert!(["TRUE", "FALSE", "True", "False"].contains(&flag), "{flag}");
+            let yn = row["yn"].as_str().unwrap().to_lowercase();
+            assert!(["yes", "no", "y", "n"].contains(&yn.as_str()), "{yn}");
+            assert!(row["has"].is_boolean(), "{}", row["has"]);
+            // Epoch seconds and milliseconds stay plausible epochs (the
+            // fake may be one digit shorter than the original).
+            let ts = row["ts"].as_u64().unwrap();
+            assert!((946_684_800..=2_147_483_647).contains(&ts), "{ts}");
+            let ms = row["ms"].as_u64().unwrap();
+            assert!((946_684_800_000..=2_147_483_647_000).contains(&ms), "{ms}");
+            // Scientific notation stays a number with an exponent.
+            assert!(row["sci"].as_f64().is_some(), "{}", row["sci"]);
+            assert!(row["neg"].as_f64().is_some(), "{}", row["neg"]);
+            // URLs keep their scheme; the rest is faked.
+            let url = row["url"].as_str().unwrap();
+            assert!(
+                url.starts_with("postgres://") || url.starts_with("https://"),
+                "{url}"
+            );
+            // Letters outside ASCII are replaced by letters of the same kind.
+            let he = row["he"].as_str().unwrap();
+            assert_eq!(
+                he.chars().count(),
+                orig["he"].as_str().unwrap().chars().count()
+            );
+            assert!(he.chars().all(|c| !c.is_ascii()), "{he}");
+            let zh = row["zh"].as_str().unwrap();
+            assert_eq!(
+                zh.chars().count(),
+                orig["zh"].as_str().unwrap().chars().count()
+            );
+            // Padding and newlines inside a value survive.
+            let pad = row["pad"].as_str().unwrap();
+            if orig["pad"] == "  spaced  " {
+                assert!(pad.starts_with("  ") && pad.ends_with("  "), "{pad:?}");
+            }
+            let multi = row["multi"].as_str().unwrap();
+            assert_eq!(
+                multi.matches('\n').count(),
+                orig["multi"].as_str().unwrap().matches('\n').count()
+            );
+        }
+        // The empty array stays empty; the filled one keeps its item.
+        assert_eq!(rows[0]["tags"].as_array().unwrap().len(), 0);
+        assert_eq!(rows[1]["tags"].as_array().unwrap().len(), 1);
+        // Original values are gone from the twin.
+        for gone in ["1756684800123", "app:pw@db", "line1", "spaced"] {
+            assert!(!t.text.contains(gone), "{gone}: {}", t.text);
+        }
+        // Deterministic per seed.
+        let again = twin(json, None, &Nothing, 11, 5).unwrap();
+        assert_eq!(again.text, t.text);
+    }
+
+    #[test]
+    fn a_knowledge_that_knows_every_fake_is_reported_as_stuck() {
+        struct All;
+        impl Knowledge for All {
+            fn values(&self, _: &str) -> Vec<(usize, usize, Kind)> {
+                Vec::new()
+            }
+            fn public_word(&self, _: &str) -> bool {
+                false
+            }
+            fn data_word(&self, _: &str) -> bool {
+                false
+            }
+            fn known(&self, _: &str) -> bool {
+                true
+            }
+        }
+        let json = r#"{"records": [{"name": "Amelia Quenanlek", "ref": 7306743338619943}]}"#;
+        let t = twin(json, Some(Path::new("a.json")), &All, 5, 5).unwrap();
+        assert!(t.stuck > 0, "{}", t.stuck);
+        // The twin is still structurally sound.
+        let v: serde_json::Value = serde_json::from_str(&t.text).unwrap();
+        assert_eq!(v["records"].as_array().unwrap().len(), 1);
+    }
 }

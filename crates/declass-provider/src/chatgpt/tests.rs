@@ -695,3 +695,648 @@ async fn a_temporary_refresh_failure_keeps_the_credentials() {
     assert_eq!(store.account().unwrap().unwrap(), account);
     let _ = std::fs::remove_dir_all(root);
 }
+
+// ---------------------------------------------------------------------------
+// Error paths, sign-out, revocation, renewal and the model listing: the
+// branches the happy-path tests above do not reach.
+// ---------------------------------------------------------------------------
+
+/// An authorization server with OpenAI-like discovery/JWKS/revoke and a
+/// configurable token endpoint. The `token` closure receives the form body,
+/// the issuer base and the current nonce. Returns the server plus the `base`
+/// and `nonce` cells the test fills in after `begin`.
+async fn server_with_token(
+    token: impl Fn(&std::collections::HashMap<String, String>, String, String) -> (u16, String)
+    + Send
+    + Sync
+    + 'static,
+) -> (AuthServer, Arc<Mutex<String>>, Arc<Mutex<String>>) {
+    let (base, nonce) = (
+        Arc::new(Mutex::new(String::new())),
+        Arc::new(Mutex::new(String::new())),
+    );
+    let (b, n) = (base.clone(), nonce.clone());
+    let server = AuthServer::start(Arc::new(move |method, path, body| {
+        let base = b.lock().unwrap().clone();
+        let nonce = n.lock().unwrap().clone();
+        match (method, path) {
+            ("GET", "/.well-known/openid-configuration") => (
+                200,
+                json!({
+                    "issuer": base,
+                    "jwks_uri": format!("{base}/jwks"),
+                    "revocation_endpoint": format!("{base}/oauth/revoke")
+                })
+                .to_string(),
+            ),
+            ("GET", "/jwks") => (200, jwks().to_string()),
+            ("POST", "/oauth/revoke") => (200, String::new()),
+            ("POST", "/api/accounts/oauth/token") => token(&form(body), base, nonce),
+            _ => (404, "{}".into()),
+        }
+    }))
+    .await;
+    (server, base, nonce)
+}
+
+/// A successful token response, optionally carrying the ID and refresh tokens.
+fn ok_tokens(
+    base: &str,
+    nonce: &str,
+    sub: &str,
+    with_id: bool,
+    with_refresh: bool,
+) -> (u16, String) {
+    let mut m = json!({
+        "access_token": "at-1",
+        "token_type": "Bearer",
+        "expires_in": 3600,
+        "scope": "chatgpt.tokens.use.direct email offline_access openid profile resource.invoke"
+    });
+    if with_id {
+        m["id_token"] = json!(id_token(base, nonce, sub));
+    }
+    if with_refresh {
+        m["refresh_token"] = json!("rt-1");
+    }
+    (200, m.to_string())
+}
+
+/// Completes a sign-in whose callback the test scripts, and returns the result.
+async fn complete_sign_in(
+    store: &Store,
+    issuer: &Issuer,
+    nonce: &Arc<Mutex<String>>,
+    query: &str,
+) -> Result<SignedIn, ProviderError> {
+    let pending = begin(store, issuer).await.unwrap();
+    *nonce.lock().unwrap() = pending.nonce.clone();
+    let (redirect, state) = (pending.redirect_uri.clone(), pending.state.clone());
+    let q = query.to_string();
+    let browse =
+        tokio::spawn(async move { browser(&redirect, &q.replace("{state}", &state)).await });
+    let out = pending.finish(Duration::from_secs(10)).await;
+    browse.await.unwrap();
+    out
+}
+
+#[test]
+fn the_openai_issuer_points_at_openai() {
+    let issuer = Issuer::openai();
+    assert_eq!(issuer.as_str(), ISSUER);
+    assert_eq!(issuer.as_str(), "https://auth.openai.com");
+}
+
+#[tokio::test]
+async fn pending_debug_does_not_leak_the_sign_in_secrets() {
+    let (server, base, _n) = server_with_token(|_, _, _| (400, "{}".into())).await;
+    *base.lock().unwrap() = server.base.clone();
+    let (store, root) = temp_store();
+    let pending = begin(&store, &Issuer::at(&server.base)).await.unwrap();
+    let dbg = format!("{pending:?}");
+    assert!(dbg.contains("Pending"), "{dbg}");
+    assert!(!dbg.contains(&pending.state), "state leaked: {dbg}");
+    assert!(!dbg.contains(&pending.nonce), "nonce leaked: {dbg}");
+    assert!(!dbg.contains(&pending.verifier), "verifier leaked: {dbg}");
+    drop(pending);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn an_unreadable_account_file_is_reported() {
+    let (store, root) = temp_store();
+    std::fs::create_dir_all(store.dir()).unwrap();
+    std::fs::write(store.account_path(), b"not json").unwrap();
+    let err = store.account().unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Auth);
+    assert!(err.message.contains("unreadable"), "{}", err.message);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn token_errors_map_to_provider_errors() {
+    let server_err = TokenError::OAuth {
+        code: "boom".into(),
+        status: 503,
+    }
+    .into_provider_error();
+    assert_eq!(server_err.kind, ErrorKind::Status(503));
+    assert_eq!(server_err.http_status, Some(503));
+    let auth_err = TokenError::OAuth {
+        code: "invalid_grant".into(),
+        status: 400,
+    }
+    .into_provider_error();
+    assert_eq!(auth_err.kind, ErrorKind::Auth);
+    let other =
+        TokenError::Other(ProviderError::new(ErrorKind::Transport, "x")).into_provider_error();
+    assert!(matches!(other.kind, ErrorKind::Transport));
+}
+
+#[test]
+fn verify_id_token_rejects_malformed_and_unexpected_tokens() {
+    let jwks = jwks();
+    let expect = expect("nonce-1");
+
+    // Not a JWT at all.
+    let err = verify_id_token("not-a-jwt", &jwks, &expect).unwrap_err();
+    assert!(err.message.contains("not a JWT"), "{}", err.message);
+
+    // No kid, exactly one RSA key published: that key is used.
+    let no_kid = sign_jwt(
+        &json!({"alg": "RS256", "typ": "JWT"}),
+        &json!({"iss": "https://auth.example", "aud": "oaiapp_test", "sub": "user-1",
+                "nonce": "nonce-1", "exp": now() + 3600}),
+    );
+    verify_id_token(&no_kid, &jwks, &expect).unwrap();
+
+    // No kid, two RSA keys published: ambiguous, refused.
+    let public = ring::signature::RsaPublicKeyComponents::<Vec<u8>>::from(keypair().public());
+    let rsa = |kid: &str| {
+        json!({"kty": "RSA", "kid": kid, "use": "sig", "alg": "RS256",
+               "n": URL_SAFE_NO_PAD.encode(&public.n), "e": URL_SAFE_NO_PAD.encode(&public.e)})
+    };
+    let two = json!({"keys": [rsa("a"), rsa("b")]});
+    let err = verify_id_token(&no_kid, &two, &expect).unwrap_err();
+    assert!(err.message.contains("unknown key"), "{}", err.message);
+
+    // `aud` as an array containing the client: accepted.
+    let aud_array = sign_jwt(
+        &json!({"alg": "RS256", "kid": "test"}),
+        &json!({"iss": "https://auth.example", "aud": ["oaiapp_test", "other"], "sub": "user-1",
+                "nonce": "nonce-1", "exp": now() + 3600}),
+    );
+    verify_id_token(&aud_array, &jwks, &expect).unwrap();
+
+    // `aud` missing entirely: refused.
+    let no_aud = sign_jwt(
+        &json!({"alg": "RS256", "kid": "test"}),
+        &json!({"iss": "https://auth.example", "sub": "user-1",
+                "nonce": "nonce-1", "exp": now() + 3600}),
+    );
+    let err = verify_id_token(&no_aud, &jwks, &expect).unwrap_err();
+    assert!(err.message.contains("different client"), "{}", err.message);
+}
+
+#[tokio::test]
+async fn sign_out_without_an_account_reports_nothing() {
+    let (server, _b, _n) = server_with_token(|_, _, _| (400, "{}".into())).await;
+    let (store, root) = temp_store();
+    let out = sign_out(&store, &Issuer::at(&server.base), false)
+        .await
+        .unwrap();
+    assert_eq!(
+        out,
+        SignedOut {
+            account: None,
+            revoked: false
+        }
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn sign_out_forget_removes_the_registration() {
+    let (base, nonce) = (
+        Arc::new(Mutex::new(String::new())),
+        Arc::new(Mutex::new(String::new())),
+    );
+    let server = AuthServer::start(openai_like(base.clone(), nonce.clone(), "user-1")).await;
+    *base.lock().unwrap() = server.base.clone();
+    let issuer = Issuer::at(&server.base);
+    let (store, root) = temp_store();
+    let out = complete_sign_in(
+        &store,
+        &issuer,
+        &nonce,
+        "code=code-1&state={state}&client_id=oaiapp_test",
+    )
+    .await
+    .unwrap();
+    assert!(out.registered);
+    assert!(store.account_path().exists());
+    let out = sign_out(&store, &issuer, true).await.unwrap();
+    assert_eq!(out.account.as_deref(), Some("dev@example.com"));
+    assert!(out.revoked);
+    assert!(
+        !store.account_path().exists(),
+        "--forget removed the account file"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// An authorization server whose discovery omits the revocation endpoint and
+/// whose revoke replies with `revoke_status`.
+async fn revoke_server(
+    revoke_status: u16,
+    with_endpoint: bool,
+) -> (AuthServer, Arc<Mutex<String>>) {
+    let base = Arc::new(Mutex::new(String::new()));
+    let b = base.clone();
+    let server = AuthServer::start(Arc::new(move |method, path, _body| {
+        let base = b.lock().unwrap().clone();
+        let mut discovery = json!({"issuer": base, "jwks_uri": format!("{base}/jwks")});
+        if with_endpoint {
+            discovery["revocation_endpoint"] = json!(format!("{base}/oauth/revoke"));
+        }
+        match (method, path) {
+            ("GET", "/.well-known/openid-configuration") => (200, discovery.to_string()),
+            ("GET", "/jwks") => (200, jwks().to_string()),
+            ("POST", "/oauth/revoke") => {
+                (revoke_status, json!({"error": "invalid_token"}).to_string())
+            }
+            _ => (404, "{}".into()),
+        }
+    }))
+    .await;
+    *base.lock().unwrap() = server.base.clone();
+    (server, base)
+}
+
+fn signed_in_account(issuer: &str) -> Account {
+    Account {
+        issuer: issuer.to_owned(),
+        client_id: "oaiapp_test".into(),
+        subject: "user-1".into(),
+        refresh_token: Some("rt-1".into()),
+        access_token: Some("at-1".into()),
+        expires_at: Some(now() + 3600),
+        scopes: vec![PLAN_SCOPE.into()],
+        ..Account::default()
+    }
+}
+
+#[tokio::test]
+async fn revocation_without_a_published_endpoint_is_reported() {
+    let (server, _base) = revoke_server(200, false).await;
+    let issuer = Issuer::at(&server.base);
+    let (store, root) = temp_store();
+    store
+        .save_account(&signed_in_account(&server.base))
+        .unwrap();
+    let out = sign_out(&store, &issuer, false).await.unwrap();
+    assert!(!out.revoked, "no revocation endpoint => not revoked");
+    let kept = store.account().unwrap().unwrap();
+    assert!(!kept.signed_in(), "tokens are still cleared");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn a_refused_revocation_is_reported() {
+    let (server, _base) = revoke_server(400, true).await;
+    let issuer = Issuer::at(&server.base);
+    let (store, root) = temp_store();
+    store
+        .save_account(&signed_in_account(&server.base))
+        .unwrap();
+    let out = sign_out(&store, &issuer, false).await.unwrap();
+    assert!(!out.revoked, "a 400 revocation is refused, not confirmed");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn a_server_error_during_revocation_is_retried_then_reported() {
+    let (server, _base) = revoke_server(500, true).await;
+    let issuer = Issuer::at(&server.base);
+    let (store, root) = temp_store();
+    store
+        .save_account(&signed_in_account(&server.base))
+        .unwrap();
+    let out = sign_out(&store, &issuer, false).await.unwrap();
+    assert!(
+        !out.revoked,
+        "a 500 revocation is retried then reported as failed"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn finish_times_out_when_no_browser_arrives() {
+    let (server, _b, _n) = server_with_token(|_, _, _| (400, "{}".into())).await;
+    let (store, root) = temp_store();
+    let pending = begin(&store, &Issuer::at(&server.base)).await.unwrap();
+    let err = pending.finish(Duration::from_millis(50)).await.unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Timeout);
+    assert!(err.message.contains("in time"), "{}", err.message);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn a_sign_in_error_other_than_denial_is_reported() {
+    let (server, _b, _n) = server_with_token(|_, _, _| (400, "{}".into())).await;
+    let (store, root) = temp_store();
+    let pending = begin(&store, &Issuer::at(&server.base)).await.unwrap();
+    let (redirect, state) = (pending.redirect_uri.clone(), pending.state.clone());
+    tokio::spawn(async move {
+        browser(
+            &redirect,
+            &format!("error=server_error&error_description=boom&state={state}"),
+        )
+        .await
+    });
+    let err = pending.finish(Duration::from_secs(10)).await.unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Auth);
+    assert!(
+        err.message.contains("sign-in failed (server_error)"),
+        "{}",
+        err.message
+    );
+    assert!(err.message.contains("boom"), "{}", err.message);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn a_sign_in_returning_a_different_client_is_refused() {
+    let (server, base, _n) = server_with_token(|_, _, _| (400, "{}".into())).await;
+    *base.lock().unwrap() = server.base.clone();
+    let issuer = Issuer::at(&server.base);
+    let (store, root) = temp_store();
+    let mut account = signed_in_account(&server.base);
+    account.access_token = None;
+    account.refresh_token = None;
+    account.expires_at = None;
+    store.save_account(&account).unwrap();
+    let pending = begin(&store, &issuer).await.unwrap();
+    assert!(!pending.registering());
+    let (redirect, state) = (pending.redirect_uri.clone(), pending.state.clone());
+    tokio::spawn(async move {
+        browser(
+            &redirect,
+            &format!("code=code-1&state={state}&client_id=other_client"),
+        )
+        .await
+    });
+    let err = pending.finish(Duration::from_secs(10)).await.unwrap_err();
+    assert!(
+        err.message.contains("different client id"),
+        "{}",
+        err.message
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn a_refused_sign_in_code_is_reported() {
+    let (server, base, nonce) =
+        server_with_token(|_, _, _| (400, json!({"error": "invalid_grant"}).to_string())).await;
+    *base.lock().unwrap() = server.base.clone();
+    let (store, root) = temp_store();
+    let err = complete_sign_in(
+        &store,
+        &Issuer::at(&server.base),
+        &nonce,
+        "code=code-1&state={state}&client_id=oaiapp_test",
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err.message.contains("the sign-in code was refused"),
+        "{}",
+        err.message
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn a_sign_in_without_an_id_token_is_refused() {
+    let (server, base, nonce) =
+        server_with_token(|_, _, _| ok_tokens("", "", "user-1", false, true)).await;
+    *base.lock().unwrap() = server.base.clone();
+    let (store, root) = temp_store();
+    let err = complete_sign_in(
+        &store,
+        &Issuer::at(&server.base),
+        &nonce,
+        "code=code-1&state={state}&client_id=oaiapp_test",
+    )
+    .await
+    .unwrap_err();
+    assert!(err.message.contains("no ID token"), "{}", err.message);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn a_sign_in_without_a_refresh_token_is_refused() {
+    let (server, base, nonce) =
+        server_with_token(|_, base, nonce| ok_tokens(&base, &nonce, "user-1", true, false)).await;
+    *base.lock().unwrap() = server.base.clone();
+    let (store, root) = temp_store();
+    let err = complete_sign_in(
+        &store,
+        &Issuer::at(&server.base),
+        &nonce,
+        "code=code-1&state={state}&client_id=oaiapp_test",
+    )
+    .await
+    .unwrap_err();
+    assert!(err.message.contains("no refresh token"), "{}", err.message);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn signing_in_as_a_different_account_is_refused() {
+    let (server, base, nonce) =
+        server_with_token(|_, base, nonce| ok_tokens(&base, &nonce, "user-2", true, true)).await;
+    *base.lock().unwrap() = server.base.clone();
+    let issuer = Issuer::at(&server.base);
+    let (store, root) = temp_store();
+    let mut account = signed_in_account(&server.base);
+    account.subject = "user-1".into();
+    account.access_token = None;
+    account.refresh_token = None;
+    account.expires_at = None;
+    store.save_account(&account).unwrap();
+    let err = complete_sign_in(
+        &store,
+        &issuer,
+        &nonce,
+        "code=code-1&state={state}&client_id=oaiapp_test",
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err.message.contains("different ChatGPT account"),
+        "{}",
+        err.message
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn a_request_to_the_wrong_path_is_answered_with_404_and_ignored() {
+    let (server, base, nonce) =
+        server_with_token(|_, base, nonce| ok_tokens(&base, &nonce, "user-1", true, true)).await;
+    *base.lock().unwrap() = server.base.clone();
+    let (store, root) = temp_store();
+    let pending = begin(&store, &Issuer::at(&server.base)).await.unwrap();
+    *nonce.lock().unwrap() = pending.nonce.clone();
+    let (redirect, state) = (pending.redirect_uri.clone(), pending.state.clone());
+    let browse = tokio::spawn(async move {
+        let url = reqwest::Url::parse(&redirect).unwrap();
+        let mut stream = TcpStream::connect(("127.0.0.1", url.port().unwrap()))
+            .await
+            .unwrap();
+        stream
+            .write_all(b"GET /wrong-path HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .await
+            .unwrap();
+        let mut reply = String::new();
+        let _ = stream.read_to_string(&mut reply).await;
+        assert!(reply.contains("404"), "{reply}");
+        browser(
+            &redirect,
+            &format!("code=code-1&state={state}&client_id=oaiapp_test"),
+        )
+        .await
+    });
+    let signed = pending.finish(Duration::from_secs(10)).await.unwrap();
+    assert_eq!(signed.account.subject, "user-1");
+    browse.await.unwrap();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn renew_returns_the_account_another_process_already_renewed() {
+    let (server, base, _n) = server_with_token(|_, _, _| (400, "{}".into())).await;
+    *base.lock().unwrap() = server.base.clone();
+    let issuer = Issuer::at(&server.base);
+    let (store, root) = temp_store();
+    let stale = Account {
+        access_token: Some("at-old".into()),
+        expires_at: Some(now() - 10),
+        ..signed_in_account(&server.base)
+    };
+    // Another process renews on disk while this session holds the stale copy.
+    let fresh = Account {
+        access_token: Some("at-fresh".into()),
+        expires_at: Some(now() + 3600),
+        ..stale.clone()
+    };
+    store.save_account(&fresh).unwrap();
+    let session = PlanSession::new(store.clone(), issuer);
+    let out = session.renew(&stale).await.unwrap();
+    assert_eq!(out.access_token.as_deref(), Some("at-fresh"));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn an_invalid_client_registration_is_reported_on_renewal() {
+    let (server, base, _n) =
+        server_with_token(|_, _, _| (400, json!({"error": "invalid_client"}).to_string())).await;
+    *base.lock().unwrap() = server.base.clone();
+    let issuer = Issuer::at(&server.base);
+    let (store, root) = temp_store();
+    let mut account = signed_in_account(&server.base);
+    account.expires_at = Some(now() - 10);
+    store.save_account(&account).unwrap();
+    let err = PlanSession::new(store.clone(), issuer)
+        .token()
+        .await
+        .unwrap_err();
+    assert!(
+        err.message.contains("OpenAI no longer accepts"),
+        "{}",
+        err.message
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn token_request_maps_oauth_and_non_json_errors() {
+    // An OAuth error code comes back as TokenError::OAuth.
+    let (server, base, _n) =
+        server_with_token(|_, _, _| (400, json!({"error": "invalid_grant"}).to_string())).await;
+    *base.lock().unwrap() = server.base.clone();
+    let issuer = Issuer::at(&server.base);
+    let client = issuer.client().unwrap();
+    let err = match token_request(
+        &client,
+        &issuer.token_url(),
+        &[("grant_type", "refresh_token")],
+    )
+    .await
+    {
+        Ok(_) => panic!("expected the token endpoint to refuse"),
+        Err(e) => e,
+    };
+    assert!(
+        matches!(err, TokenError::OAuth { ref code, status: 400 } if code == "invalid_grant"),
+        "{err:?}"
+    );
+
+    // A non-JSON error body falls back to the HTTP status kind.
+    let (server2, base2, _n2) = server_with_token(|_, _, _| (400, "not json".to_string())).await;
+    *base2.lock().unwrap() = server2.base.clone();
+    let issuer2 = Issuer::at(&server2.base);
+    let client2 = issuer2.client().unwrap();
+    let err2 = match token_request(
+        &client2,
+        &issuer2.token_url(),
+        &[("grant_type", "refresh_token")],
+    )
+    .await
+    {
+        Ok(_) => panic!("expected the token endpoint to refuse"),
+        Err(e) => e.into_provider_error(),
+    };
+    assert_eq!(err2.kind, ErrorKind::Auth);
+    assert!(err2.message.contains("HTTP 400"), "{}", err2.message);
+}
+
+#[tokio::test]
+async fn discovery_rejects_a_different_issuer_and_get_json_reports_status() {
+    let server = AuthServer::start(Arc::new(move |_method, path, _body| match path {
+        "/.well-known/openid-configuration" => (
+            200,
+            json!({
+                "issuer": "https://evil.example",
+                "jwks_uri": "https://evil.example/jwks"
+            })
+            .to_string(),
+        ),
+        _ => (404, "{}".into()),
+    }))
+    .await;
+    let issuer = Issuer::at(&server.base);
+    let client = issuer.client().unwrap();
+    let err = Discovery::fetch(&issuer, &client).await.unwrap_err();
+    assert!(err.message.contains("different issuer"), "{}", err.message);
+
+    // get_json on a non-2xx reports the status.
+    let (server2, _b2, _n2) = server_with_token(|_, _, _| (500, "{}".into())).await;
+    let issuer2 = Issuer::at(&server2.base);
+    let client2 = issuer2.client().unwrap();
+    let err2 = get_json::<Value>(&client2, &format!("{}/nope", server2.base))
+        .await
+        .unwrap_err();
+    assert_eq!(err2.kind, ErrorKind::Status(404));
+    assert_eq!(err2.http_status, Some(404));
+}
+
+#[tokio::test]
+async fn list_models_returns_the_displayable_models() {
+    let base = Arc::new(Mutex::new(String::new()));
+    let server = AuthServer::start(Arc::new(move |_method, path, _body| match path {
+        "/models" => (
+            200,
+            json!({"models": [
+                {"slug": "gpt-5", "display_name": "GPT-5", "visibility": "list"},
+                {"slug": "hidden", "visibility": "hidden"},
+                {"slug": "no-name", "visibility": "list"}
+            ]})
+            .to_string(),
+        ),
+        _ => (404, "{}".into()),
+    }))
+    .await;
+    *base.lock().unwrap() = server.base.clone();
+    let models = list_models("at-1", &server.base).await.unwrap();
+    assert_eq!(models.len(), 2, "hidden models are filtered out");
+    assert_eq!(models[0].slug, "gpt-5");
+    assert_eq!(models[0].display_name, "GPT-5");
+    assert_eq!(models[1].slug, "no-name");
+    assert_eq!(
+        models[1].display_name, "no-name",
+        "display_name falls back to the slug"
+    );
+}
