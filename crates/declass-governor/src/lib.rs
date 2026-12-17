@@ -532,13 +532,8 @@ impl Table {
 
     /// Every process: finds new children.
     fn refresh(&mut self) {
-        self.sys.refresh_processes_specifics(
-            sysinfo::ProcessesToUpdate::All,
-            true,
-            sysinfo::ProcessRefreshKind::nothing()
-                .with_memory()
-                .with_cpu(),
-        );
+        self.sys
+            .refresh_processes_specifics(sysinfo::ProcessesToUpdate::All, true, kinds());
     }
 
     /// Only `pids` (those that ended are dropped from the table).
@@ -547,9 +542,7 @@ impl Table {
         self.sys.refresh_processes_specifics(
             sysinfo::ProcessesToUpdate::Some(&pids),
             true,
-            sysinfo::ProcessRefreshKind::nothing()
-                .with_memory()
-                .with_cpu(),
+            kinds(),
         );
     }
 
@@ -576,6 +569,18 @@ impl Table {
         }
         map
     }
+}
+
+/// What every listed process is refreshed with. Tasks (threads) are left out:
+/// sysinfo lists each Linux task as a process of its own by default, and
+/// `/proc/<tid>/status` reports the whole thread group's resident size, so a
+/// threaded process would be counted once per thread — and each count could
+/// be killed on its own.
+fn kinds() -> sysinfo::ProcessRefreshKind {
+    sysinfo::ProcessRefreshKind::nothing()
+        .without_tasks()
+        .with_memory()
+        .with_cpu()
 }
 
 #[cfg(all(test, unix))]

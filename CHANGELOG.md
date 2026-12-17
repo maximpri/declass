@@ -24,6 +24,12 @@ runners.
 - Return an unreachable address to its field for correction. A server that lists no models
   can still use a typed model name. Show messages under the input field.
 
+### Fixed
+
+- Count each process once under the memory governor on Linux. The process table
+  listed every thread as a process of its own, so a threaded command was counted
+  once per thread and could be killed on a count that was never its own.
+
 ### CI and releases
 
 - Run the project gate (`./cicd.sh check`) on GitHub-hosted runners for every push to
