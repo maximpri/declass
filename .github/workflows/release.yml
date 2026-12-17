@@ -1,0 +1,138 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Unsigned release candidates on GitHub-hosted runners. A pushed v* tag (or a
+# manual dispatch) builds the four supported targets with ./cicd.sh build — each
+# job runs the project gate first, freezes the committed source with vendored
+# dependencies, builds offline and smoke-checks the binary — then attaches every
+# artifact to the GitHub release, with notes taken from the changelog section of
+# that version. Signing stays a local step with the owner key
+# (tools/release.sh); nothing here creates signatures or touches keys.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  TOOLCHAIN: "1.97.1"
+
+jobs:
+  candidate:
+    name: candidate (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            target: aarch64-apple-darwin
+          - os: macos-latest
+            target: x86_64-apple-darwin
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+    steps:
+      - uses: actions/checkout@v4
+
+      # The x86_64 macOS candidate cross-compiles on the arm64 runner.
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.TOOLCHAIN }}
+          components: rustfmt, clippy
+          targets: ${{ matrix.target }}
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny
+
+      - name: Build the unsigned candidate
+        run: >-
+          ./cicd.sh build
+          --targets "${{ matrix.target }}"
+          --out "$RUNNER_TEMP/dist"
+
+      - name: Collect the artifacts
+        run: |
+          test -d "$RUNNER_TEMP/dist/assets"
+          find "$RUNNER_TEMP/dist" -maxdepth 2 -type f | sort
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: candidate-${{ matrix.target }}
+          path: |
+            ${{ runner.temp }}/dist/declass-*-source.tar.gz
+            ${{ runner.temp }}/dist/assets/**
+          if-no-files-found: error
+
+  publish:
+    name: publish
+    needs: candidate
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: candidate-*
+          path: release-dist
+
+      - name: Create the release and upload the assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
+            tag="$GITHUB_REF_NAME"
+          else
+            raw=$(grep -m1 '^version = "' Cargo.toml | cut -d'"' -f2)
+            tag="v$raw"
+          fi
+          version="${tag#v}"
+          echo "Release tag: $tag"
+
+          awk -v ver="$version" '
+            index($0, "## " ver " ") == 1 { found = 1; next }
+            found && /^## / { exit }
+            found { print }
+          ' CHANGELOG.md > notes.md
+          if [ ! -s notes.md ]; then
+            echo "no changelog section for $version" >&2
+            exit 1
+          fi
+
+          # One file per basename: the source archive is identical in every job.
+          declare -A seen
+          files=()
+          while IFS= read -r f; do
+            b=$(basename "$f")
+            if [ -z "${seen[$b]:-}" ]; then
+              seen[$b]=1
+              files+=("$f")
+            fi
+          done < <(find release-dist -type f | sort)
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "no artifacts downloaded" >&2
+            exit 1
+          fi
+          printf '%s\n' "${files[@]}"
+
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "Release $tag already exists; uploading new assets."
+            gh release upload "$tag" --clobber "${files[@]}"
+          else
+            gh release create "$tag" \
+              --title "Declass $version" \
+              --notes-file notes.md \
+              "${files[@]}"
+          fi
