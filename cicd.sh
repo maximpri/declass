@@ -131,6 +131,10 @@ printf '== full host gate (%s); log: %s/logs/gate.log\n' "$host" "$out"
 # the hermetic one for the build below.
 if [ -n "$caller_tmpdir" ]; then
     export TMPDIR="$caller_tmpdir"
+else
+    # Linux runners leave TMPDIR unset; the gate's temporary directories
+    # then fall back to /tmp, outside the checkout like the caller's own.
+    unset TMPDIR
 fi
 tools/gate.sh >"$out/logs/gate.log" 2>&1 || fail "gate failed; see $out/logs/gate.log"
 export TMPDIR="$cache/tmp"
