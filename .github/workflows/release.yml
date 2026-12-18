@@ -93,12 +93,13 @@ jobs:
           if-no-files-found: error
 
       # A failed candidate keeps its logs: the gate writes every step's
-      # output to dist/logs, which is otherwise lost with the job.
+      # output to dist/logs, which is otherwise lost with the job. The name
+      # stays clear of the candidate-* pattern the publish job downloads.
       - name: Keep the build logs even on failure
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: candidate-logs-${{ matrix.target }}
+          name: build-logs-${{ matrix.target }}
           path: ${{ runner.temp }}/dist/logs/**
           if-no-files-found: ignore
 
@@ -141,9 +142,15 @@ jobs:
           fi
 
           # One file per basename: the source archive is identical in every job.
+          # Only release assets belong on the release: the packaged files
+          # under assets/ and the source archive; logs stay out.
           declare -A seen
           files=()
           while IFS= read -r f; do
+            case "$f" in
+              */assets/* | *-source.tar.gz) ;;
+              *) continue ;;
+            esac
             b=$(basename "$f")
             if [ -z "${seen[$b]:-}" ]; then
               seen[$b]=1
