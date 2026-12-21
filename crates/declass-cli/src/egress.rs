@@ -22,19 +22,36 @@ pub(crate) fn bridge_helper(args: &[std::ffi::OsString]) -> Option<i32> {
     Some(declass_sandbox::bridge::main(args.cloned().collect()))
 }
 
-/// The run's `sandbox.network`. With `registries`, the proxy starts on the
-/// first command that needs it.
+/// Intersect the proxy rules with the owner's exact grants. Even legacy
+/// "all" must use the proxy. Empty grants disable the network sandbox route.
+pub(crate) fn registries(cfg: &Config) -> Result<Vec<String>> {
+    let mode = cfg.str("sandbox.network")?;
+    if mode == "off" {
+        return Ok(Vec::new());
+    }
+    let registries = declass_egress::Hosts::parse(&cfg.list("sandbox.registries")?)
+        .map_err(|e| anyhow!("sandbox.registries: {e}"))?;
+    let mut entries = cfg.list("network.commands.allow")?;
+    entries.retain(|entry| {
+        entry.rsplit_once(':').is_some_and(|(name, port)| {
+            port.parse()
+                .is_ok_and(|port| mode == "all" || registries.allows(name, port))
+        })
+    });
+    declass_egress::Hosts::parse(&entries).map_err(|e| anyhow!("network.commands.allow: {e}"))?;
+    Ok(entries)
+}
+
 pub(crate) fn network(cfg: &Config) -> Result<Network> {
-    Ok(match cfg.str("sandbox.network")?.as_str() {
-        "off" => Network::Off,
-        "all" => Network::All,
-        _ => {
-            let hosts = declass_egress::Hosts::parse(&cfg.list("sandbox.registries")?)
-                .map_err(|e| anyhow!("sandbox.registries: {e}"))?;
-            let helper = vec![std::env::current_exe()?.into_os_string(), BRIDGE_ARG.into()];
-            Network::Registries(Arc::new(Registries::new(hosts, helper)))
-        }
-    })
+    let entries = registries(cfg)?;
+    if entries.is_empty() {
+        return Ok(Network::Off);
+    }
+    let hosts = declass_egress::Hosts::parse(&entries).map_err(anyhow::Error::msg)?;
+    let helper = vec![std::env::current_exe()?.into_os_string(), BRIDGE_ARG.into()];
+    Ok(Network::Registries(Arc::new(Registries::new(
+        hosts, helper,
+    ))))
 }
 
 #[cfg(test)]
@@ -52,9 +69,17 @@ mod tests {
     #[test]
     fn the_mode_follows_the_configuration() {
         let (_d, cfg) = config("");
+        assert_eq!(network(&cfg).unwrap().name(), "off");
+        let (_d, cfg) = config(
+            "[network.commands]\nallow=['crates.io:443','elsewhere.test:443','crates.io:1234']",
+        );
+        assert_eq!(registries(&cfg).unwrap(), ["crates.io:443"]);
         assert_eq!(network(&cfg).unwrap().name(), "registries");
         let (_d, cfg) = config("[sandbox]\nnetwork = true\n");
-        assert_eq!(network(&cfg).unwrap().name(), "all");
+        assert_eq!(network(&cfg).unwrap().name(), "off");
+        let (_d, cfg) =
+            config("[sandbox]\nnetwork='all'\n[network.commands]\nallow=['elsewhere.test:443']");
+        assert_eq!(network(&cfg).unwrap().name(), "registries");
         let (_d, cfg) = config("[sandbox]\nnetwork = \"off\"\n");
         assert_eq!(network(&cfg).unwrap().name(), "off");
         let (_d, cfg) = config("[sandbox]\nregistries = [\"https://x.example/\"]\n");

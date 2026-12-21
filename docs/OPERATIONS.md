@@ -53,7 +53,7 @@ No run, audit or vault is created.
 | Report field | Meaning |
 | --- | --- |
 | Local and frontier destinations | Origin, enabled status and endpoint trust decision, or `not set up` before a model is chosen; credentials and API paths are omitted |
-| Command network | Off, approved registry hosts or unrestricted, after applying the selected mode |
+| Command network | Off or exact proxy destinations after applying the [network policy](USAGE.md#outbound-network-policy) and selected mode |
 | Web and MCP | Search origins, web-fetch host policy and remote tool-server origins; networked MCP is disabled in top clearance |
 | Exceptions | Settings that loosen the defaults, with their configuration origin; values are omitted |
 | File rules | Matching path rule (matched as a run matches it, names in either Unicode form) or persistent classification for each inventoried file |

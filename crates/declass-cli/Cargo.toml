@@ -13,6 +13,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+declass-network.workspace = true
 declass-agent.workspace = true
 declass-extensions.workspace = true
 declass-integrity.workspace = true
@@ -52,6 +53,7 @@ unicode-segmentation = "1"
 
 
 [dev-dependencies]
+declass-network = { workspace = true, features = ["test-support"] }
 # The workspace test reads a terminal's screen back (MIT).
 vt100 = "0.16"
 declass-boundary = { workspace = true, features = ["test-support"] }

@@ -15,6 +15,7 @@ workspace = true
 # Only HTTP proxying. Which hosts are allowed comes from the caller; what is
 # recorded goes to the caller's sink (the agent's audit log).
 [dependencies]
+declass-network.workspace = true
 declass-boundary.workspace = true
 declass-sandbox.workspace = true
 declass-web.workspace = true
@@ -23,4 +24,5 @@ futures-util.workspace = true
 url = "2"
 
 [dev-dependencies]
+declass-network = { workspace = true, features = ["test-support"] }
 tokio.workspace = true

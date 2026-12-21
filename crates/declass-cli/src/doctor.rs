@@ -172,7 +172,7 @@ pub async fn run(ws: &Path, online: bool, emb: &Embedding) -> Vec<Check> {
     let mut out = vec![version(emb.product())];
     let owner = declass_config::owner_config_path();
     let project = ws.join(".declass/config.toml");
-    let cfg = match Config::load_with(&owner, Some(&project), emb.policy_source()) {
+    let cfg = match crate::load_config(ws, emb) {
         Ok(c) => {
             out.push(config_loaded(&c, &owner, &project));
             out.extend(policy_layer(&c, &owner, &project));
@@ -192,6 +192,7 @@ pub async fn run(ws: &Path, online: bool, emb: &Embedding) -> Vec<Check> {
         Some(c) => {
             out.push(posture(c));
             out.push(approval(c));
+            out.push(network_policy(c));
             out.push(command_network(c));
             out.push(detection_rules(declass_boundary::rules::imported()));
             out.push(language_servers(c));
@@ -228,8 +229,8 @@ pub async fn run(ws: &Path, online: bool, emb: &Embedding) -> Vec<Check> {
 }
 
 /// Configured MCP servers: stdio servers are started in the sandbox (with a
-/// run's hidden paths). Servers with network access, including stdio servers,
-/// are only contacted with `--online`; each reports its tools, then is stopped.
+/// run's hidden paths). HTTP servers require a grant and `--online`.
+/// Servers requesting unrestricted stdio networking never start.
 async fn mcp_servers(c: &Config, ws: &Path, online: bool) -> Vec<Check> {
     let configured = crate::mcp::configured(c);
     if configured.is_empty() {
@@ -242,28 +243,14 @@ async fn mcp_servers(c: &Config, ws: &Path, online: bool) -> Vec<Check> {
     let mut out = Vec::new();
     let mut start = Vec::new();
     for (name, s) in configured {
-        // A local server trusted with sensitive data gets real values (its
-        // arguments' placeholders are resolved); with network it can send
-        // them anywhere, and no check sees what it sends.
         if let Ok((server, true)) = &s
-            && server.is_local_sensitive()
             && server.network
+            && matches!(server.launch, declass_mcp::Launch::Command { .. })
         {
-            out.push(
-                check(
-                    "mcp",
-                    Status::Warn,
-                    format!(
-                        "server `{name}` (stdio, trust = \"sensitive\", network = true): it receives \
-real values and has network, so it can send them anywhere; the outbound check does not see what it \
-sends (a risk the owner accepted)"
-                    ),
-                )
-                .fix(format!(
-                    "declass config set mcp.servers.{name}.network false, or trust = \"public\" \
-(its arguments are then checked and placeholders never resolved)"
-                )),
-            );
+            out.push(check("mcp", Status::Warn,
+                format!("server `{name}` (stdio): network = true is blocked by network.default; server not started"))
+                .fix(format!("declass config set mcp.servers.{name}.network false")));
+            continue;
         }
         // Credential stores every other process is denied.
         if let Ok((server, true)) = &s
@@ -340,7 +327,7 @@ need them"
             )
             .fix(format!(
                 "check mcp.servers.{0}.command/args or url (`declass config list`); a stdio server runs \
-in the command sandbox without network unless mcp.servers.{0}.network = true, and gets only the \
+in the command sandbox without network, and gets only the \
 environment variables named in mcp.servers.{0}.env",
                 r.name
             )),
@@ -507,38 +494,57 @@ fn approval(c: &Config) -> Check {
     }
 }
 
+/// Show blocked model destinations even when offline checks cannot contact them.
+fn network_policy(c: &Config) -> Check {
+    use declass_network::Channel;
+    let mut missing = Vec::new();
+    for (channel, key) in [
+        (Channel::Frontier, "frontier.base_url"),
+        (Channel::Local, "local.base_url"),
+    ] {
+        if (channel == Channel::Frontier && c.str("clearance.required").is_ok_and(|s| s == "top"))
+            || (channel == Channel::Local && !c.bool("local.enabled").unwrap_or_default())
+        {
+            continue;
+        }
+        let grants = c.list(channel.key()).unwrap_or_default();
+        let mut urls = vec![c.str(key).unwrap_or_default()];
+        if channel == Channel::Frontier && c.str("frontier.auth").is_ok_and(|s| s == "chatgpt") {
+            urls.push(declass_provider::chatgpt::ISSUER.into());
+        }
+        for url in urls {
+            if let Some(target) = declass_network::authority(&url)
+                && !grants.iter().any(|s| s.eq_ignore_ascii_case(&target))
+            {
+                missing.push(format!("{target} in {}", channel.key()));
+            }
+        }
+    }
+    let detail = "deny by default, exact grants only, mandatory network-audit.jsonl";
+    if missing.is_empty() {
+        check("outbound policy", Status::Pass, detail)
+    } else {
+        check("outbound policy", Status::Warn, format!("{detail}. Missing grants for {}",missing.join(", ")))
+            .fix("review `declass privacy` and grant only trusted host:port pairs with `declass config set network.<channel>.allow` and --confirm")
+    }
+}
+
 /// Commands' network (`sandbox.network`, `sandbox.registries`).
 fn command_network(c: &Config) -> Check {
-    let mut result = match c.str("sandbox.network").unwrap_or_default().as_str() {
-        "off" => check(
-            "command network",
-            Status::Pass,
-            "off: sandboxed commands have no network (package installs fail)",
-        ),
-        "all" => check(
-            "command network",
-            Status::Pass,
-            "all: sandboxed commands reach any host, except sensitive_data commands and checks that \
-             can read protected source (none)",
-        ),
-        _ => match c
-            .list("sandbox.registries")
-            .map_err(|e| e.to_string())
-            .and_then(|l| declass_egress::Hosts::parse(&l).map(|_| l.len()))
-        {
-            Ok(n) => check(
+    let mut result = match crate::egress::registries(c) {
+        Ok(names) if names.is_empty() || c.str("clearance.required").is_ok_and(|s| s == "top") => {
+            check(
                 "command network",
                 Status::Pass,
-                format!(
-                    "registries: sandboxed commands reach the {n} hosts in sandbox.registries \
-                     through declass's egress proxy (every connection audited), nothing else; \
-                     sensitive_data commands and checks that can read protected source have none"
-                ),
-            ),
-            Err(e) => check("command network", Status::Fail, e).fix(
-                "correct sandbox.registries in the owner config (host names, *.domain, :port)",
-            ),
-        },
+                "off: sandboxed commands have no network (package installs fail)",
+            )
+        }
+        Ok(names) => check(
+            "command network",
+            Status::Pass,
+            format!("only via the audited proxy to {}", names.join(", ")),
+        ),
+        Err(e) => check("command network", Status::Fail, e.to_string()),
     };
     if let Some(note) = c.notes.iter().find(|n| n.contains("sandbox.network")) {
         result.detail.push_str(&format!("; {note}"));
@@ -1455,6 +1461,13 @@ fn language_servers(c: &Config) -> Check {
 /// the native backend's sources are asked only by runs).
 async fn web_search(c: &Config, ws: &Path, online: bool) -> Check {
     const NAME: &str = "web search";
+    if c.list("network.web.allow").is_ok_and(|g| g.is_empty()) {
+        return check(
+            NAME,
+            Status::Skip,
+            "network.web.allow is empty: no web tools",
+        );
+    }
     match c.bool("web.enabled") {
         Ok(true) => {}
         Ok(false) => return check(NAME, Status::Skip, "web.enabled is off: no web tools"),
@@ -2069,7 +2082,7 @@ mod tests {
         let n = command_network(&c);
         assert!(
             n.detail
-                .starts_with("all: sandboxed commands reach any host"),
+                .starts_with("off: sandboxed commands have no network"),
             "{}",
             n.detail
         );

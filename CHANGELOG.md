@@ -1,6 +1,16 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 # Changelog
 
+## Unreleased
+
+- Outbound connections now require explicit owner grants for each channel. Existing
+  installations must [grant model destinations](docs/USAGE.md#outbound-network-policy)
+  before use, including loopback. Web tools and command networking start offline.
+- The command proxy enforces grants even with `sandbox.network = "all"`. Stdio MCP
+  servers requesting network access are refused. Install their dependencies in advance.
+- `declass privacy` shows destination grants. `declass doctor` reports missing model
+  grants. Policy decisions go to the owner's private `network-audit.jsonl`.
+
 ## 0.5.0 — 2026-12-17
 
 Setup finds local servers more completely and asks for their keys less often, and

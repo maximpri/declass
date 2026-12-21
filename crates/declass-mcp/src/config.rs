@@ -55,7 +55,7 @@ pub struct ServerConfig {
     /// (header name, variable name).
     pub headers_env: Vec<(String, String)>,
     pub trust: Trust,
-    /// Network access for a stdio server's sandbox.
+    /// Legacy unrestricted-network request. The hub refuses these stdio servers.
     pub network: bool,
     /// Credential stores in the home directory (entries of the sandbox's
     /// list, such as `.kube`) a stdio server may read after all; every other

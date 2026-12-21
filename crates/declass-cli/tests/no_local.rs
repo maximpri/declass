@@ -6,6 +6,9 @@
 //! and none of the planted values appears in any frontier request. Local-only
 //! mode and settings that need a local model to protect data are refused.
 
+#[path = "support/network.rs"]
+mod network;
+
 use declass_provider::mock_http::MockServer;
 use serde_json::{Value, json};
 use std::collections::VecDeque;
@@ -134,6 +137,7 @@ fn env(owner_config: &str) -> Env {
 /// `declass` with `DECLASS_LOCAL_PORTS` pointing at `local_trap`, where a bootstrap
 /// probe would land.
 fn declass(e: &Env, args: &[&str], local_trap: &MockServer) -> Output {
+    network::frontier(&e.home, args);
     Command::new(env!("CARGO_BIN_EXE_declass"))
         .args(args)
         .arg("--workspace")

@@ -984,13 +984,85 @@ pub const REGISTRY: &[Setting] = &[
         "Show test, build and install output condensed: failing tests with their assertions, the first error of each kind with its location, and the summary counts; passing tests, progress and repeated lines are left out. The whole output stays readable with read_raw. Privacy mode only, and only for output the frontier may see: output held as sensitive is never condensed, and pass-through mode shows output as it is."
     ),
     s!(
+        "network.default",
+        Choice(&["deny"]),
+        r#""deny""#,
+        Owner,
+        Any,
+        false,
+        "Outbound destinations are denied unless explicitly granted for their channel."
+    ),
+    s!(
+        "network.audit",
+        Bool,
+        "true",
+        Owner,
+        OnlyTrue,
+        false,
+        "Every outbound policy decision is recorded in the owner network audit log. Required."
+    ),
+    s!(
+        "network.frontier.allow",
+        List,
+        "[]",
+        Owner,
+        RemoveOnly,
+        true,
+        "Exact host:port grants for frontier. An empty list denies all. Existing channel restrictions still apply."
+    ),
+    s!(
+        "network.local.allow",
+        List,
+        "[]",
+        Owner,
+        RemoveOnly,
+        true,
+        "Exact host:port grants for local. An empty list denies all. Existing channel restrictions still apply."
+    ),
+    s!(
+        "network.commands.allow",
+        List,
+        "[]",
+        Owner,
+        RemoveOnly,
+        true,
+        "Exact host:port grants for commands. An empty list denies all. Existing channel restrictions still apply."
+    ),
+    s!(
+        "network.web.allow",
+        List,
+        "[]",
+        Owner,
+        RemoveOnly,
+        true,
+        "Exact host:port grants for web. An empty list denies all. Existing channel restrictions still apply."
+    ),
+    s!(
+        "network.mcp.allow",
+        List,
+        "[]",
+        Owner,
+        RemoveOnly,
+        true,
+        "Exact host:port grants for mcp. An empty list denies all. Existing channel restrictions still apply."
+    ),
+    s!(
+        "network.advisories.allow",
+        List,
+        "[]",
+        Owner,
+        RemoveOnly,
+        true,
+        "Exact host:port grants for advisories. An empty list denies all. Existing channel restrictions still apply."
+    ),
+    s!(
         "sandbox.network",
         Choice(&["all", "registries", "off"]),
         r#""registries""#,
         Project,
         OnlyLaterChoice,
         true,
-        "Network for sandboxed commands and checks. `registries`: only through declass's egress proxy to the package registries in sandbox.registries (every connection audited as `egress`), plus servers the command starts on loopback. `off`: none. `all`: unrestricted (a command could send anything it can read anywhere). Commands run with sensitive_data, and checks that can read protected source, never get network. The old true and false still read as all and off."
+        "Network for sandboxed commands and checks. `registries`: only through declass's egress proxy to the package registries in sandbox.registries (every connection audited as `egress`), plus servers the command starts on loopback. `off`: none. `all`: use the proxy for network.commands.allow without the registry filter. All modes require exact network.commands.allow grants. Commands run with sensitive_data, and checks that can read protected source, never get network. The old true and false still read as all and off."
     ),
     s!(
         "sandbox.registries",
@@ -1008,7 +1080,7 @@ pub const REGISTRY: &[Setting] = &[
         Project,
         OnlyFalse,
         true,
-        "Offer the web tools (`web_fetch`, and `web_search` when a search backend is available, which with web.search.backend = `auto` is always). Requests are made by the host, GET only, to public addresses only; pages are scanned like public content and shown as untrusted data. Commands' own network is sandbox.network."
+        "Offer the web tools when network.web.allow has grants (`web_fetch`, and `web_search` when a search backend is available, which with web.search.backend = `auto` is always). Requests are made by the host, GET only, to public addresses only; pages are scanned like public content and shown as untrusted data. Commands' own network is sandbox.network."
     ),
     s!(
         "web.search.backend",
@@ -1293,7 +1365,7 @@ pub const REGISTRY: &[Setting] = &[
         Owner,
         Any,
         true,
-        "Network access for a stdio server's sandbox."
+        "Legacy request for unrestricted networking. A stdio server requesting network is refused."
     ),
     s!(
         "mcp.servers.*.read_home_secrets",
@@ -1549,6 +1621,18 @@ fn validate(s: &Setting, v: &Value) -> Result<(), ConfigError> {
             message: m.into(),
         })
     };
+    if s.key == "network.audit" && v.as_bool() != Some(true) {
+        return bad("network auditing is required");
+    }
+    if s.key.starts_with("network.")
+        && s.key.ends_with(".allow")
+        && let Some(entries) = v.as_array()
+        && !entries
+            .iter()
+            .all(|item| item.as_str().is_some_and(declass_network::valid))
+    {
+        return bad("expected exact host:port entries (no wildcards, URLs or metadata hosts)");
+    }
     match (s.kind, v) {
         (Bool, Value::Boolean(_)) | (Str, Value::String(_)) => Ok(()),
         (Int { min, max }, Value::Integer(i)) if (min..=max).contains(i) => Ok(()),

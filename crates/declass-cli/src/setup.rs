@@ -373,6 +373,9 @@ fn choose_model(
 /// unless a selection is passed. Ambiguous cloud credentials always require
 /// a provider choice; `--yes` never silently chooses a data recipient.
 pub async fn auto(cfg: &mut Config, options: AutoOptions) -> Result<i32> {
+    if cfg.list("network.local.allow")?.is_empty() {
+        eprintln!("{NETWORK_HINT}");
+    }
     let mut changes: Vec<(&str, Value)> = Vec::new();
     let select_frontier = options.provider.is_some()
         || options.model.is_some()
@@ -897,6 +900,8 @@ fn set_commands(base_url: &str, model: &str, key_env: Option<&str>) -> String {
     )
 }
 
+pub(crate) const NETWORK_HINT: &str = "Outbound connections require owner grants before discovery. For example, run `declass config set network.local.allow '[\"127.0.0.1:11434\"]' --confirm` for local Ollama. Grant cloud hosts separately in network.frontier.allow.";
+
 /// When the owner has not configured a local endpoint, looks for a server on
 /// loopback. Returns `Ok(None)` when configuration applies, `Ok(Some(..))` to
 /// use a single unambiguous server for this run, or `Err(code)` after printing
@@ -904,6 +909,9 @@ fn set_commands(base_url: &str, model: &str, key_env: Option<&str>) -> String {
 pub async fn bootstrap(cfg: &Config) -> Result<Option<Bootstrap>, i32> {
     if cfg.origin("local.base_url") != Some(Origin::Default) {
         return Ok(None);
+    }
+    if cfg.list("network.local.allow").is_ok_and(|l| l.is_empty()) {
+        eprintln!("{NETWORK_HINT}");
     }
     let ports = bootstrap_ports();
     let list: Vec<String> = ports.iter().map(u16::to_string).collect();

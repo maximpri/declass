@@ -15,6 +15,7 @@ workspace = true
 # The boundary makes the only request this crate sends (`Checked`); nothing
 # here decides what may be sent.
 [dependencies]
+declass-network.workspace = true
 declass-boundary.workspace = true
 reqwest.workspace = true
 tokio.workspace = true
@@ -24,4 +25,5 @@ thiserror.workspace = true
 url = "2"
 
 [dev-dependencies]
+declass-network = { workspace = true, features = ["test-support"] }
 tokio.workspace = true

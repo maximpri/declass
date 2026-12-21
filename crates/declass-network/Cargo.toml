@@ -1,0 +1,25 @@
+[package]
+name = "declass-network"
+description = "Process-wide outbound destination policy and address checks"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+declass-fs.workspace = true
+serde_json.workspace = true
+reqwest.workspace = true
+tokio.workspace = true
+url = "2"
+ipnet = "2"
+
+[features]
+# Only for standalone transport fixtures without a CLI or owner config.
+test-support = []

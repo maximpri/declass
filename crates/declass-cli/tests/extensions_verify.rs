@@ -336,7 +336,9 @@ fn advisories_revoke_a_malicious_package_and_feeds_are_fetched_and_kept() {
     std::fs::write(
         home.join("config.toml"),
         format!(
-            r#"[extensions]
+            r#"[network.advisories]
+allow = ["127.0.0.1:{port}"]
+[extensions]
 advisory_urls = ["http://127.0.0.1:{port}/feed.json"]
 
 [mcp.servers.mail]

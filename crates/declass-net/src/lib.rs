@@ -19,6 +19,7 @@
 //! sensitive, and never shown in errors.
 
 pub use declass_boundary::third_party::{Body, Checked, Method};
+pub use declass_network::Channel;
 use futures_util::future::BoxFuture;
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -59,6 +60,7 @@ pub async fn lookup(
     request: &Checked,
 ) -> std::io::Result<Option<Vec<SocketAddr>>> {
     let url = request.url();
+    declass_network::check_url(Channel::Web, url, "resolve").map_err(std::io::Error::other)?;
     let port = url.port_or_known_default().unwrap_or(80);
     match url.host() {
         Some(url::Host::Domain(name)) => resolver.resolve(name.to_owned(), port).await.map(Some),
@@ -143,14 +145,16 @@ impl std::fmt::Debug for Credentials {
 
 /// A client for checked requests.
 pub struct Client {
+    channel: Channel,
     inner: reqwest::Client,
     pin: Option<(String, SocketAddr)>,
 }
 
 impl Client {
-    pub fn new(options: Options) -> Result<Self, NetError> {
+    pub fn new(channel: Channel, options: Options) -> Result<Self, NetError> {
         let mut b = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
+            .dns_resolver(std::sync::Arc::new(declass_network::Resolver))
             .no_proxy()
             .connect_timeout(options.connect_timeout);
         if let Some(t) = options.timeout {
@@ -163,6 +167,7 @@ impl Client {
             b = b.resolve(name, *addr);
         }
         Ok(Self {
+            channel,
             inner: b
                 .build()
                 .map_err(|e| NetError::Invalid(format!("client: {e}")))?,
@@ -185,6 +190,7 @@ impl Client {
                 "the request is for another host than the checked address".into(),
             ));
         }
+        declass_network::check_url(self.channel, &r.url, "request").map_err(NetError::Invalid)?;
         let method = match r.method {
             Method::Get => reqwest::Method::GET,
             Method::Head => reqwest::Method::HEAD,
@@ -289,10 +295,13 @@ mod tests {
                 Outgoing::post_json(url, serde_json::json!({"a": 1})).header("Accept", "x/y"),
             )
             .unwrap();
-        let client = Client::new(Options {
-            pin: Some(("api.test".into(), SocketAddr::from(([127, 0, 0, 1], port)))),
-            ..Options::default()
-        })
+        let client = Client::new(
+            Channel::Web,
+            Options {
+                pin: Some(("api.test".into(), SocketAddr::from(([127, 0, 0, 1], port)))),
+                ..Options::default()
+            },
+        )
         .unwrap();
         let creds = Credentials::new(vec![("Authorization".into(), "Bearer k-123".into())]);
         assert!(!format!("{creds:?}").contains("k-123"));

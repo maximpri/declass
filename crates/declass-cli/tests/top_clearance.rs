@@ -138,12 +138,12 @@ fn env(local: &Model, frontier: &MockServer, project_config: Option<&str>) -> En
     std::fs::write(
         home.join("config.toml"),
         format!(
-            "[frontier]\nbase_url = \"http://127.0.0.1:{}/v1\"\n\
+            "[network.local]\nallow=['127.0.0.1:{2}']\n[frontier]\nbase_url = \"http://127.0.0.1:{}/v1\"\n\
 [local]\nbase_url = \"{}\"\nmodel = \"coder\"\n\
 [sandbox]\nnetwork = \"all\"\n\
 [mcp.servers.remote]\nurl = \"https://mcp.example.test/mcp\"\n",
             frontier.port,
-            local.url()
+            local.url(), local.port
         ),
     )
     .unwrap();
@@ -319,8 +319,8 @@ fn an_aliased_frontier_model_runs_and_old_pricing_settings_are_ignored() {
     std::fs::write(
         e.home.join("config.toml"),
         format!(
-            "[frontier]\nbase_url={:?}\nmodel=\"private-alias\"\n[local]\nenabled=false\n[pricing]\noffline=true\nfrontier_model=\"openai/gpt-5.5\"\n",
-            frontier.url()
+            "[network.frontier]\nallow=['127.0.0.1:{1}']\n[frontier]\nbase_url={:?}\nmodel=\"private-alias\"\n[local]\nenabled=false\n[pricing]\noffline=true\nfrontier_model=\"openai/gpt-5.5\"\n",
+            frontier.url(), frontier.port
         ),
     )
     .unwrap();
@@ -408,6 +408,9 @@ fn a_session_continues_in_top_clearance_and_cannot_leave_it() {
     let trap = MockServer::start(&[]);
     let e = env(&local, &trap, None);
     let url = frontier.url();
+    #[path = "support/network.rs"]
+    mod network;
+    network::frontier(&e.home, &["--frontier-url", &url]);
     let mut chat = Chat::start(command(
         &e,
         &[

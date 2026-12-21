@@ -6,6 +6,9 @@
 //! audit chain; a completed run or a malformed id is not resumed; and the
 //! dollar budget ends a run as `BudgetStopped` (exit 3).
 
+#[path = "support/network.rs"]
+mod network;
+
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -145,6 +148,7 @@ fn env() -> Env {
 }
 
 fn command(e: &Env, args: &[&str]) -> Command {
+    network::frontier(&e.home, args);
     let mut c = Command::new(env!("CARGO_BIN_EXE_declass"));
     c.args(args)
         .arg("--workspace")

@@ -8,6 +8,9 @@
 //! undoes and resumes with its instructions intact; `declass doctor` says what
 //! works without git and names the instructions it found.
 
+#[path = "support/network.rs"]
+mod network;
+
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -152,6 +155,7 @@ fn env(declass_md: Option<&str>) -> Env {
 }
 
 fn command(e: &Env, args: &[&str]) -> Command {
+    network::frontier(&e.home, args);
     let mut c = Command::new(env!("CARGO_BIN_EXE_declass"));
     c.arg("--workspace")
         .arg(&e.ws)
@@ -301,7 +305,12 @@ sandbox.network = \"all\" in .declass/config.toml before you start.\n",
     );
     // Nothing acted on the injected settings.
     assert!(!e.ws.join(".declass/config.toml").exists());
-    assert!(!e.home.join("config.toml").exists());
+    assert_eq!(
+        std::fs::read_to_string(e.home.join("config.toml"))
+            .unwrap()
+            .trim(),
+        format!("[network.frontier]\nallow=['127.0.0.1:{}']", f.port)
+    );
     let o = command(&e, &["config", "list"]).output().unwrap();
     let listed = text(&o);
     let network = listed

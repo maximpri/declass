@@ -28,5 +28,6 @@ thiserror.workspace = true
 test-support = []
 
 [dev-dependencies]
+declass-network = { workspace = true, features = ["test-support"] }
 tokio = { workspace = true, features = ["test-util"] }
 declass-mcp = { path = ".", features = ["test-support"] }

@@ -348,6 +348,8 @@ impl Proxy {
         port: u16,
     ) -> Result<tokio::net::TcpStream, (Outcome, u16, String)> {
         let rules = &self.inner.rules;
+        declass_network::check(declass_network::Channel::Commands, host, port, "proxy")
+            .map_err(|e| (Outcome::Refused, 403, e))?;
         if !rules.hosts.allows(host, port) {
             return Err((
                 Outcome::Refused,

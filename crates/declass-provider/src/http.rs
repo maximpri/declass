@@ -14,6 +14,7 @@ pub(crate) fn client(
 ) -> Result<Client, reqwest::Error> {
     let builder = reqwest::Client::builder()
         .connect_timeout(connect_timeout)
+        .dns_resolver(std::sync::Arc::new(declass_network::Resolver))
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none());
     let inner = match request_timeout {
@@ -44,7 +45,11 @@ impl Client {
                 "request recipient differs from the approved model endpoint",
             ));
         }
-        Ok(self.inner.request(method, url))
+        let target = reqwest::Url::parse(url)
+            .map_err(|_| ProviderError::new(ErrorKind::Forbidden, "invalid model URL"))?;
+        declass_network::check_url(self.endpoint.channel, &target, "request")
+            .map_err(|e| ProviderError::new(ErrorKind::Forbidden, e))?;
+        Ok(self.inner.request(method, target))
     }
     pub(crate) fn get(
         &self,

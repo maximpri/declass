@@ -36,7 +36,7 @@ Ordinary commands cannot read sensitive paths, Git history, Declass state or con
 - Code: [sandbox](../crates/declass-sandbox/src/lib.rs), [sensitive-file handling](../crates/declass-boundary/src/engine.rs).
 - Tests: `a_sensitive_data_command_cannot_read_the_vault`, `a_file_derived_by_a_sensitive_data_command_stays_sensitive_when_read`, and `a_file_derived_into_target_stays_sensitive_when_read` in [privacy scenarios](../crates/declass-cli/tests/privacy_scenarios.rs).
 - Network evidence: [sandbox network tests](../crates/declass-sandbox/tests/network.rs), [independent egress-oracle scenarios](../crates/declass-cli/tests/egress_oracle.rs). Those are separate from the new demo's audit inspection.
-- Limit: normal registry access is allowed by default. `sandbox.network = "off"` tightens that. Do not describe hybrid mode as air-gapped.
+- [Destination policy](USAGE.md#outbound-network-policy) denies connections by default. [Network policy tests](../crates/declass-cli/tests/network_policy.rs) cover denied destinations, DNS, redirects and mandatory logging. Approved destinations can receive content, including encrypted command traffic whose payload the proxy cannot inspect.
 
 ## 3. The repository cannot promote its own permissions
 

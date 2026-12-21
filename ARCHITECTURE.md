@@ -93,6 +93,7 @@ declass-release (release tooling: the `declass-sbom` SBOM generator) links no de
 | `declass-fs` | `PinnedParent` handle-relative I/O (paths opened only as spelled on disk), atomic durable writes, private (0600) files, workspace lock, `.declass` path registry, where a workspace's git history is kept (`gitdir`) | Open a workspace path by string after validation |
 | `declass-governor` | Memory limits for a process tree: follows the tree from its root (id plus start time), reads the physical footprint, stops a process above the per-process limit, the largest above the tree limit or under critical machine pressure, and every member left when the watch ends; the configured limits (`set_limits`) | Signal a process outside the tree it watches |
 | `declass-sandbox` | Seatbelt/bwrap profiles (write and deny-read lists; `effective_deny_read` adds the credential stores and the paths registered with `deny_to_every_process` to every process), a test-only escape probe (`declass-probe`, `tests/containment.rs`), network modes (`Network`: off, the egress proxy's route, all) and the bubblewrap bridge to the proxy (`bridge`), the list of credential stores in the home directory (`HOME_SECRETS`), env allowlist, output cap with spill file, process-tree and process-group capture and kill | Decide what a command is allowed to mean (no refusal logic) |
+| `declass-network` | Process-wide host and port grants, destination audit and DNS address classification | Permit an ungranted destination or continue after audit failure |
 | `declass-egress` | The egress proxy commands reach package registries through: `CONNECT` and plain-HTTP `GET`/`HEAD`, host allowlist (`Hosts`), its own name resolution with the web tools' address classes, the TLS server-name check, each plain request and tunnel host checked by the run's guard, one route per command, one event per connection | Look inside a TLS tunnel, or decide which command gets network |
 | `declass-net` | The product's one HTTP client and resolver for third parties: sends only a `declass_boundary::third_party::Checked` request (no redirects, no proxy from the environment, a checked address pinned), adds owner credentials after the check, resolves only a checked request's host | Build a request itself, or send anything unchecked |
 | `declass-git` | Private checkpoint store; the only functions that spawn `git` (`run`, and `spawn` for output read as it comes); plumbing-only commits of given paths (`commit_paths`), operator identity, commit blockers; file listing (git, or outside a repository a walk honouring `.gitignore`, `walk`) | Inherit the user's git config, hooks or fsmonitor |
@@ -619,10 +620,21 @@ checked and pinned, no redirects, capped, gzip decoded) → the source's parser.
 (host, bytes, outcome, note) becomes one `web_request` audit event and a line of the rendered
 reply, which is presented as `Source::Web` like any result.
 
+### Process-wide destination policy
+
+`declass_cli::main_with` requires a policy before dispatch. Config loading installs a single
+immutable `declass-network` policy for all threads, including discovery and diagnostics.
+The six owner lists start empty. The model HTTP factory preserves the role, the third-party
+client takes an explicit channel, and the command proxy checks the commands list. Web DNS
+requires a separate check before lookup. Unpinned HTTP clients use the shared DNS resolver,
+which rejects mixed public/private answers. Each destination check writes to the private
+owner audit log before proceeding. See [outbound network policy](docs/USAGE.md#outbound-network-policy).
+
 ### 5.6b Commands' network (egress proxy)
 
-`sandbox.network` (`RunConfig.network`, `crates/declass-agent/src/egress.rs`): `off`, `registries`
-(the default) or `all`. `tools::sandboxed` picks each command's `declass_sandbox::Network`: a
+The CLI computes `RunConfig.network` from `network.commands.allow` and `sandbox.network`.
+Empty grants or `off` select `Off`. Both `registries` and `all` use the proxy, with an extra
+registry intersection for `registries`. `tools::sandboxed` picks each command's `declass_sandbox::Network`: a
 `sensitive_data` command gets `Off`, and so does a check when the presenter lets checks read more
 than ordinary commands (protected source); ordinary commands, sub-agents' read-only commands and
 the other checks get the run's mode. With `registries`, the run's `declass_egress::Proxy` is created
@@ -716,7 +728,7 @@ merging; a server-name collision is an error. The CLI
 starts a `Hub` in `prepare` (runs and sessions alike; `RunConfig.mcp`, `None` without servers):
 each enabled server in parallel, a stdio server through `declass_sandbox::spawn` (the command profile:
 `Presenter::hidden_from_commands` as deny-read, writes to the workspace and a per-server scratch
-directory, network per `network`, the base environment plus the variables named in `env`; under
+directory, network off, the base environment plus the variables named in `env`; under
 bubblewrap its input is a named pipe, since bubblewrap's standard input carries the seccomp
 filter), an HTTP server from the host. A host `Admission` (`Setup.admission`; the CLI's
 `integrity::Gate` under `extensions.integrity`) sees each stdio command line before it runs
@@ -1292,9 +1304,9 @@ Each is backed by a test, except where noted.
     within its paths (its commands cannot write the workspace), and its requests pass the same gate.
     The local explorer has only reading tools, sends raw content only to a local-role endpoint, and
     its report reaches the frontier only through `Presenter::present` (`Source::Explore`).
-11. A sandboxed command reaches no network but the egress proxy (and its own loopback servers)
-    unless `sandbox.network = "all"`; a `sensitive_data` command reaches none in any mode; the proxy
-    resolves only listed names and connects only to public addresses.
+11. A sandboxed command starts offline. When granted network access it can reach only the
+    egress proxy and its own loopback servers. A `sensitive_data` command stays offline in
+    every mode. The proxy resolves only listed names and connects only to public addresses.
 12. No product code sends to a third party except `declass-net`, which sends only a `Checked`
     request, and only `Guard::check` (a presenter's policy over every part of the request) makes
     one; the other code that opens connections is `declass-provider` (the frontier and the local

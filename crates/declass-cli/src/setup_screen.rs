@@ -118,6 +118,9 @@ impl SetupBackend for Backend {
             ));
         }
         let cfg = self.cfg.lock().unwrap();
+        if cfg.list("network.local.allow").is_ok_and(|l| l.is_empty()) {
+            warnings.push(crate::setup::NETWORK_HINT.into());
+        }
         Found {
             providers,
             servers,

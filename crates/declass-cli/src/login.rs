@@ -124,6 +124,12 @@ fn show_status(cfg: &Config, account: Option<&Account>) -> Result<i32> {
 
 /// Opens `url` in the default browser; false when that is not possible.
 pub(crate) fn open_browser(url: &str) -> bool {
+    let Ok(target) = url::Url::parse(url) else {
+        return false;
+    };
+    if declass_network::check_url(declass_network::Channel::Frontier, &target, "browser").is_err() {
+        return false;
+    }
     let program = if cfg!(target_os = "macos") {
         "open"
     } else {

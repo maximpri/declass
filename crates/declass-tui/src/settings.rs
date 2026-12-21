@@ -21,8 +21,10 @@ pub fn screen_of(key: &str) -> Option<Tab> {
         "frontier" | "local" | "clearance" => Some(Tab::Models),
         "sensitivity" | "images" => Some(Tab::Sensitivity),
         "ip" => Some(Tab::Ip),
-        "limits" | "session" | "context" | "checks" | "sandbox" | "oversight" | "web" | "git"
-        | "mcp" | "lsp" | "subagents" | "explore" | "review" | "extensions" => Some(Tab::Limits),
+        "limits" | "session" | "context" | "checks" | "sandbox" | "network" | "oversight"
+        | "web" | "git" | "mcp" | "lsp" | "subagents" | "explore" | "review" | "extensions" => {
+            Some(Tab::Limits)
+        }
         "data" => Some(Tab::Data),
         _ => None,
     }
@@ -138,8 +140,8 @@ fn help_for(tab: Tab) -> &'static str {
     match tab {
         Tab::Limits => {
             "Limits and bounds for each run: frontier requests, wall clock, finish attempts, command timeouts, \
-the checks run at finish, context masking, commands' network (sandbox.network: off, registries through \
-the egress proxy, or all; sandbox.registries owner only), operator approval \
+the checks run at finish, context masking, outbound network grants (network.*: owner only, \
+restart after changes), command proxy filters (sandbox.*), operator approval \
 (oversight.approve, owner only) and language servers (lsp.*; lsp.servers owner only). A project may only lower \
 limits, tighten the sandbox network and turn language servers off. Skills and plugins can be disabled \
 for this workspace with extensions.skills_enabled and extensions.plugins_enabled."

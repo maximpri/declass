@@ -61,6 +61,7 @@ declass-review = { path = "crates/declass-review" }
 declass-agent = { path = "crates/declass-agent" }
 declass-tui = { path = "crates/declass-tui" }
 declass-web = { path = "crates/declass-web" }
+declass-network = { path = "crates/declass-network" }
 declass-net = { path = "crates/declass-net" }
 declass-egress = { path = "crates/declass-egress" }
 declass-mcp = { path = "crates/declass-mcp" }
