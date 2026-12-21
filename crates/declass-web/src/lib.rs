@@ -21,7 +21,7 @@
 //! and sent by `declass-net`, which sends nothing else. Presenting what comes
 //! back is the agent's job.
 
-pub mod guard;
+pub use declass_network::guard;
 pub mod html;
 pub mod search;
 
@@ -352,12 +352,15 @@ impl Web {
         host: Option<(&str, SocketAddr)>,
         timeout: Duration,
     ) -> Result<Client, WebError> {
-        Client::new(Options {
-            timeout: Some(timeout),
-            connect_timeout: timeout,
-            user_agent: Some(USER_AGENT),
-            pin: host.map(|(name, addr)| (name.to_owned(), addr)),
-        })
+        Client::new(
+            declass_net::Channel::Web,
+            Options {
+                timeout: Some(timeout),
+                connect_timeout: timeout,
+                user_agent: Some(USER_AGENT),
+                pin: host.map(|(name, addr)| (name.to_owned(), addr)),
+            },
+        )
         .map_err(|e| WebError::Network(e.to_string()))
     }
 
@@ -721,8 +724,9 @@ public sources directly"
         };
         let mut slot = self.mcp.lock().await;
         if slot.is_none() {
-            let transport = declass_mcp::Transport::http(url.as_str(), headers, guard.clone())
-                .map_err(failed)?;
+            let transport =
+                declass_mcp::Transport::web_search(url.as_str(), headers, guard.clone())
+                    .map_err(failed)?;
             *slot = Some(
                 declass_mcp::Client::connect(transport, timeout)
                     .await

@@ -16,7 +16,7 @@ fn preview_and_slash_command_are_offline_and_create_no_run() {
     trap.set_nonblocking(true).unwrap();
     let url = format!("http://{}/v1", trap.local_addr().unwrap());
     std::fs::write(owner.join("config.toml"), format!(
-        "[local]\nbase_url = {url:?}\n[frontier]\nbase_url = {url:?}\n[extensions]\nplugins_enabled = false\n[mcp.servers.trap]\nurl = {url:?}\nenabled = true\n"
+        "[network]\nfrontier.allow=['{addr}']\nlocal.allow=['{addr}']\n[local]\nbase_url = {url:?}\n[frontier]\nbase_url = {url:?}\n[extensions]\nplugins_enabled = false\n[mcp.servers.trap]\nurl = {url:?}\nenabled = true\n", addr=trap.local_addr().unwrap()
     )).unwrap();
     std::fs::write(ws.join(".env"), "PRIVATE_CONTENT_NEVER_IN_PREVIEW").unwrap();
     std::fs::write(ws.join(".gitignore"), ".env\n").unwrap();

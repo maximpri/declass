@@ -7,6 +7,9 @@
 //! its one audit log verifies. Approval on without a terminal refuses a
 //! session, and `declass resume` refuses one.
 
+#[path = "support/network.rs"]
+mod network;
+
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -182,6 +185,7 @@ fn env() -> Env {
 }
 
 fn command(e: &Env, args: &[&str]) -> Command {
+    network::frontier(&e.home, args);
     let mut c = Command::new(env!("CARGO_BIN_EXE_declass"));
     c.arg("--workspace")
         .arg(&e.ws)
@@ -800,6 +804,7 @@ fn the_workspace_on_a_terminal() {
         Step::Call("reply", json!({"message": "Hello from the workspace."})),
     ]);
     let url = f.url();
+    network::frontier(&e.home, &["--frontier-url", &url]);
     let script: Vec<String> = if cfg!(target_os = "macos") {
         ["script", "-q", "/dev/null"].map(str::to_owned).to_vec()
     } else {

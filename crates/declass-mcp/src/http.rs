@@ -101,7 +101,12 @@ fn valid_header(name: &str, value: &str) -> bool {
 }
 
 impl Http {
-    pub fn new(url: &str, headers: &[(String, String)], guard: Guard) -> Result<Self, McpError> {
+    pub fn new(
+        channel: declass_net::Channel,
+        url: &str,
+        headers: &[(String, String)],
+        guard: Guard,
+    ) -> Result<Self, McpError> {
         let url = check_url(url)?;
         for (name, value) in headers {
             if !valid_header(name, "") {
@@ -114,10 +119,13 @@ impl Http {
                 )));
             }
         }
-        let client = Client::new(Options {
-            connect_timeout: Duration::from_secs(10),
-            ..Options::default()
-        })
+        let client = Client::new(
+            channel,
+            Options {
+                connect_timeout: Duration::from_secs(10),
+                ..Options::default()
+            },
+        )
         .map_err(|e| McpError::Config(e.to_string()))?;
         Ok(Self {
             client,

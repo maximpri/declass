@@ -4,8 +4,7 @@
 //! The owner configures servers (`[mcp.servers.<name>]`); at run start each
 //! enabled server is started (stdio: in the command sandbox, with the same
 //! hidden paths as commands, the workspace as working directory, a cleared
-//! environment plus the variables named in `env`, network only when
-//! configured) or connected to (streamable HTTP), and its tools are listed
+//! environment plus the variables named in `env`, no network) or connected to (streamable HTTP), and its tools are listed
 //! once. They are offered as `mcp__<server>__<tool>`; the set is fixed for the
 //! run and sorted with the other tools.
 //!
@@ -317,6 +316,11 @@ async fn connect(
 ) -> Result<(Live, Vec<Tool>), Start> {
     let (transport, mut process) = match &cfg.launch {
         Launch::Command { command, args } => {
+            if cfg.network {
+                return Err(Start::Refused(
+                    "network.default forbids unrestricted stdio network access".into(),
+                ));
+            }
             let extra_env = cfg
                 .env
                 .iter()
@@ -325,7 +329,7 @@ async fn connect(
             let spec = declass_sandbox::Spec {
                 workspace: setup.workspace.to_path_buf(),
                 scratch: scratch(setup, &cfg.name),
-                network: cfg.network.into(),
+                network: declass_sandbox::Network::Off,
                 timeout: cfg.timeout,
                 output_cap: 0,
                 spill_file: None,

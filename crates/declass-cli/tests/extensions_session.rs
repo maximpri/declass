@@ -6,6 +6,9 @@
 //! frontier asks for the skill each time; what it gets back shows whether
 //! the skill was loaded.
 
+#[path = "support/network.rs"]
+mod network;
+
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -145,6 +148,7 @@ fn skill(root: &Path, name: &str, body: &str) {
 }
 
 fn declass(e: &Env, args: &[&str]) -> Output {
+    network::frontier(&e.home, args);
     Command::new(env!("CARGO_BIN_EXE_declass"))
         .args(args)
         .arg("--workspace")

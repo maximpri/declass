@@ -89,8 +89,9 @@ fn configured(e: &Env, server: &MockServer, model: &str) {
     owner_config(
         e,
         &format!(
-            "[frontier]\nbase_url = \"{u}\"\nmodel = \"glm-5.3-flash\"\napi_key_env = \"ZAI_API_KEY\"\n[local]\nbase_url = \"{u}\"\nmodel = \"{model}\"\n",
-            u = server.base_url()
+            "[network]\nfrontier.allow=['127.0.0.1:{port}']\nlocal.allow=['127.0.0.1:{port}']\nweb.allow=['127.0.0.1:{port}']\n[frontier]\nbase_url = \"{u}\"\nmodel = \"glm-5.3-flash\"\napi_key_env = \"ZAI_API_KEY\"\n[local]\nbase_url = \"{u}\"\nmodel = \"{model}\"\n",
+            u = server.base_url(),
+            port = server.port
         ),
     );
 }
@@ -337,8 +338,9 @@ fn online_doctor_speaks_the_frontier_dialect() {
     owner_config(
         &e,
         &format!(
-            "[frontier]\nbase_url = \"{}\"\nmodel = \"claude-opus-5-5\"\ndialect = \"anthropic\"\n",
-            server.base_url()
+            "[network.frontier]\nallow=['127.0.0.1:{1}']\n[frontier]\nbase_url = \"{}\"\nmodel = \"claude-opus-5-5\"\ndialect = \"anthropic\"\n",
+            server.base_url(),
+            server.port
         ),
     );
     let (_, report) = doctor(&e, &["--online"], &[("ZAI_API_KEY", "k")]);
@@ -366,8 +368,9 @@ fn online_doctor_speaks_the_frontier_dialect() {
     owner_config(
         &e,
         &format!(
-            "[frontier]\nbase_url = \"{}\"\nmodel = \"claude-opus-5-5\"\ndialect = \"anthropic\"\nvision = true\n",
-            server.base_url()
+            "[network.frontier]\nallow=['127.0.0.1:{1}']\n[frontier]\nbase_url = \"{}\"\nmodel = \"claude-opus-5-5\"\ndialect = \"anthropic\"\nvision = true\n",
+            server.base_url(),
+            server.port
         ),
     );
     let (code, report) = doctor(&e, &["--online"], &[("ZAI_API_KEY", "k")]);
@@ -542,9 +545,10 @@ fn bootstrap_asks_when_the_choice_is_ambiguous_or_empty() {
     let e = env();
     // A cloud model is set up (a closed loopback port); a local model is not.
     let frontier = "[frontier]\nbase_url = \"http://127.0.0.1:9/v1\"\nmodel = \"m\"\n";
-    owner_config(&e, frontier);
     let two = MockServer::start(&[("GET /v1/models", 200, r#"{"data":[{"id":"a"},{"id":"b"}]}"#)]);
     let port = two.port.to_string();
+    let frontier = format!("[network.local]\nallow=['127.0.0.1:{port}']\n{frontier}");
+    owner_config(&e, &frontier);
     let o = declass_with(&e, &["run", "task"], &[("DECLASS_LOCAL_PORTS", &port)]);
     assert_eq!(o.status.code(), Some(2), "{}", text(&o));
     let out = text(&o);
@@ -690,8 +694,9 @@ fn bootstrap_uses_a_single_server_for_this_run_only() {
     owner_config(
         &e,
         &format!(
-            "[frontier]\nbase_url='{}'\nmodel='m'\n",
-            frontier.base_url()
+            "[network]\nfrontier.allow=['127.0.0.1:{1}']\nlocal.allow=['127.0.0.1:{port}']\n[frontier]\nbase_url='{}'\nmodel='m'\n",
+            frontier.base_url(),
+            frontier.port
         ),
     );
     let o = declass_with(&e, &["run", "task"], &[("DECLASS_LOCAL_PORTS", &port)]);
@@ -930,6 +935,17 @@ fn the_searxng_preset_sets_up_private_search_and_starts_nothing() {
     let log = e.home.join("state/config-audit.jsonl");
     assert_eq!(verify(&log).unwrap(), Verification::Intact { records: 4 });
 
+    let grant = declass(
+        &e,
+        &[
+            "config",
+            "set",
+            "network.web.allow",
+            r#"["127.0.0.1:8899"]"#,
+            "--confirm",
+        ],
+    );
+    assert!(grant.status.success(), "{}", text(&grant));
     // Offline, doctor names the instance without contacting it.
     let (_, report) = doctor(&e, &[], &[]);
     assert_eq!(status(&report, "web search"), "pass", "{report}");
@@ -944,7 +960,16 @@ fn the_searxng_preset_sets_up_private_search_and_starts_nothing() {
 fn doctor_names_the_search_backend_and_who_receives_the_queries() {
     let e = env();
     let no_brave = ("BRAVE_API_KEY", "");
-    // Nothing configured: the native backend, whose every source receives
+    let backend_config = |e: &Env, config: &str| {
+        owner_config(
+            e,
+            &format!(
+                "[network.web]\nallow=['api.stackexchange.com:443','en.wikipedia.org:443','api.github.com:443','crates.io:443','api.z.ai:443']\n{config}"
+            ),
+        );
+    };
+    backend_config(&e, "");
+    // The native backend, whose every source receives
     // the queries; the workspace's Cargo.toml adds crates.io.
     std::fs::write(e.ws.join("Cargo.toml"), "[package]\nname = \"x\"\n").unwrap();
     let (_, report) = doctor(&e, &[], &[no_brave]);
@@ -959,7 +984,7 @@ fn doctor_names_the_search_backend_and_who_receives_the_queries() {
         assert!(d.contains(want), "{want}: {d}");
     }
     // A Z.ai frontier with its key: `auto` is Z.ai's own search.
-    owner_config(
+    backend_config(
         &e,
         "[frontier]\nbase_url = \"https://api.z.ai/api/coding/paas/v4\"\nmodel = \"glm-5.3-flash\"\napi_key_env = \"ZAI_API_KEY\"\n",
     );
@@ -971,7 +996,7 @@ fn doctor_names_the_search_backend_and_who_receives_the_queries() {
     );
     assert!(!report.to_string().contains("zk-doctor-1"));
     // Z.ai by name: the plan's search, and who receives the queries.
-    owner_config(
+    backend_config(
         &e,
         "[frontier]\nbase_url = \"https://api.z.ai/api/coding/paas/v4\"\nmodel = \"glm-5.3-flash\"\napi_key_env = \"ZAI_API_KEY\"\n[web.search]\nbackend = \"zai\"\n",
     );
@@ -982,19 +1007,19 @@ fn doctor_names_the_search_backend_and_who_receives_the_queries() {
         "{d}"
     );
     // An explicit backend without its key warns with a fix; `none` skips.
-    owner_config(&e, "[web.search]\nbackend = \"brave\"\n");
+    backend_config(&e, "[web.search]\nbackend = \"brave\"\n");
     let (_, report) = doctor(&e, &[], &[no_brave]);
     assert_eq!(status(&report, "web search"), "warn", "{report}");
     assert!(detail(&report, "web search").contains("$BRAVE_API_KEY is not set"));
     // An unknown source fails with a fix.
-    owner_config(&e, "[web.search]\nsources = [\"google\"]\n");
+    backend_config(&e, "[web.search]\nsources = [\"google\"]\n");
     let (_, report) = doctor(&e, &[], &[no_brave]);
     assert_eq!(status(&report, "web search"), "fail", "{report}");
     assert!(detail(&report, "web search").contains("unknown source \"google\""));
-    owner_config(&e, "[web.search]\nbackend = \"none\"\n");
+    backend_config(&e, "[web.search]\nbackend = \"none\"\n");
     let (_, report) = doctor(&e, &[], &[]);
     assert_eq!(status(&report, "web search"), "skip", "{report}");
-    owner_config(&e, "[web]\nenabled = false\n");
+    backend_config(&e, "[web]\nenabled = false\n");
     let (_, report) = doctor(&e, &[], &[]);
     assert_eq!(status(&report, "web search"), "skip", "{report}");
 }
@@ -1013,9 +1038,10 @@ fn online_doctor_asks_the_owners_searxng_for_json() {
         owner_config(
             &e,
             &format!(
-                "[frontier]\nbase_url = \"{u}\"\n[local]\nbase_url = \"{u}\"\nmodel = \"coder\"\n\
+                "[network]\nfrontier.allow=['127.0.0.1:{port}']\nlocal.allow=['127.0.0.1:{port}']\nweb.allow=['127.0.0.1:{port}']\n[frontier]\nbase_url = \"{u}\"\n[local]\nbase_url = \"{u}\"\nmodel = \"coder\"\n\
 [web.search]\nbackend = \"searxng\"\nsearxng_url = \"{url}\"\n",
-                u = server.base_url()
+                u = server.base_url(),
+                port = server.port
             ),
         )
     };
@@ -1031,7 +1057,7 @@ fn online_doctor_asks_the_owners_searxng_for_json() {
 
 #[test]
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-fn offline_doctor_does_not_start_stdio_servers_with_network() {
+fn even_online_doctor_does_not_start_stdio_servers_with_network() {
     let e = env();
     let frontier = MockServer::start(&[("GET /v1/models", 200, LISTING)]);
     let mut config = format!(
@@ -1054,12 +1080,8 @@ fn offline_doctor_does_not_start_stdio_servers_with_network() {
         let args: &[&str] = if online { &["--online"] } else { &[] };
         let (_, report) = doctor(&e, args, &[]);
         for trust in ["public", "sensitive"] {
-            assert_eq!(
-                e.ws.join(format!("networked-{trust}-started")).exists(),
-                online,
-                "network-enabled {trust} MCP process ran during offline doctor: {report}"
-            );
-            let expected = if online { "pass" } else { "skip" };
+            assert!(!e.ws.join(format!("networked-{trust}-started")).exists());
+            let expected = "warn";
             assert!(
                 report["checks"].as_array().unwrap().iter().any(|c| {
                     c["name"] == "mcp"
@@ -1081,9 +1103,6 @@ fn offline_doctor_does_not_start_stdio_servers_with_network() {
 #[test]
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn doctor_warns_about_a_sensitive_stdio_server_with_network() {
-    // A server trusted with sensitive data gets real values (placeholders
-    // resolved); with network it can send them anywhere, and no outbound
-    // check sees what it sends: an owner-accepted risk, named by doctor.
     let e = env();
     let server = |trust: &str, network: bool| {
         format!(
@@ -1111,17 +1130,11 @@ fn doctor_warns_about_a_sensitive_stdio_server_with_network() {
     assert!(
         warnings.iter().any(|d| d.contains("`vault`")
             && d.contains("network = true")
-            && d.contains("real values")),
+            && d.contains("blocked")),
         "{warnings:?}"
     );
-    // A sensitive server without network, and a public one (its arguments
-    // are checked), are not flagged.
-    assert!(
-        !warnings
-            .iter()
-            .any(|d| d.contains("`local`") || d.contains("`open`")),
-        "{warnings:?}"
-    );
+    assert!(warnings.iter().any(|d| d.contains("`open`")));
+    assert!(!warnings.iter().any(|d| d.contains("`local`")));
 }
 
 #[test]

@@ -13,6 +13,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+declass-network.workspace = true
 tokio.workspace = true
 reqwest.workspace = true
 futures-util.workspace = true
@@ -35,6 +36,7 @@ ring.workspace = true
 test-support = []
 
 [dev-dependencies]
+declass-network = { workspace = true, features = ["test-support"] }
 num-bigint = "0.4"
 proptest.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

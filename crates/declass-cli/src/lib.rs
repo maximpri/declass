@@ -485,6 +485,13 @@ fn load_config(ws: &Path, emb: &Embedding) -> Result<Config> {
         Some(&ws.join(".declass/config.toml")),
         emb.policy_source(),
     )?;
+    let mut policy = declass_network::Policy::new(declass_config::owner_state_dir());
+    for channel in declass_network::Channel::ALL {
+        policy
+            .set(channel, cfg.list(channel.key())?)
+            .map_err(anyhow::Error::msg)?;
+    }
+    declass_network::install(policy).map_err(anyhow::Error::msg)?;
     for note in &cfg.notes {
         eprintln!("warning: {note}");
     }
@@ -1533,6 +1540,7 @@ pub(crate) fn workspace_settings(ws: &Path, emb: &Embedding) -> declass_tui::wor
 /// embedding program's `main` should not print, prompt or change any state
 /// before calling it.
 pub fn main_with(embedding: Embedding) -> ExitCode {
+    declass_network::require_policy();
     let args: Vec<OsString> = std::env::args_os().collect();
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()

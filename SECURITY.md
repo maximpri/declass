@@ -812,7 +812,7 @@ does all the work, and every way out that hybrid mode checks is closed instead:
 |---|---|---|
 | Frontier provider | placeholders, handles, local answers | none: no frontier is built for the run; `--frontier-url`/`--frontier-model` are refused |
 | Web tools | checked requests to public hosts | not offered |
-| Commands' network | `sandbox.network` (the egress proxy to package registries by default) | none, whatever `sandbox.network` says, loopback included |
+| Commands' network | `sandbox.network` (offline until granted) | none, whatever `sandbox.network` says, loopback included |
 | MCP servers | as configured | only stdio servers without network; servers reached over HTTP (loopback too) or with `network = true` are not started, and the run says which |
 | Sub-agents | the frontier, or `subagents.model` | the local model |
 | Local model | reads sensitive content | reads and writes everything; the only connection that leaves Declass |
@@ -835,6 +835,24 @@ messages and refuses to switch back.
 
 ## Egress: everything that leaves this machine
 
+**Destination policy applies to every row below for the CLI and `main_with`.** Each
+channel requires an explicit owner grant for the exact host and effective port before
+lookup or transmission, including credentials, setup probes, loopback and redirects.
+Missing grants, invalid policy and audit write errors prevent transmission. The
+[configuration guide](docs/USAGE.md#outbound-network-policy) lists all six channels.
+A grant permits a destination subject to the channel controls below. It never overrides
+content checks or gives a subprocess an unrestricted network. For unpinned HTTP clients
+DNS answers must be public, except that `localhost` must resolve exclusively to loopback.
+Explicit literal addresses still face the channel's trust rules and metadata exclusions.
+
+This is application enforcement. It covers the CLI's own requests and sandboxed tools.
+Separate applications such as a browser opened for authentication, downstream requests
+made by approved servers, external build and installation tools, and arbitrary embedding
+code are outside this boundary. Standalone production transport consumers must install their own policy. Only the
+`test-support` feature permits isolated transport fixtures to run without installation.
+The CLI requires installation even in test builds.
+The owner log records grant decisions. Kernel-denied sandbox calls never reach this log.
+
 The frontier provider is not the only party Declass sends to. Every way Declass, or a process it starts,
 can send bytes to another party is listed below with what can flow, the check that applies, and
 how the check is enforced: **structurally** (a type, a sandbox rule or a gate check makes the
@@ -848,10 +866,9 @@ names what was by convention until the egress audit of 2026-09-26 (DECLASS-2026-
 | `web_search`, native (the default) | each source asked: Stack Exchange, Wikimedia, GitHub, registries, Hacker News, arXiv | the query, in each source's URL | the query checked once for all its recipients, then every source's request in every part | structural (each request). Before: the query text only |
 | `web_search`, single backends: SearXNG, Brave, Wikipedia, Z.ai's API, Z.ai's coding-plan server (MCP) | the backend, and whatever the owner's SearXNG forwards to | the query in the URL, a JSON body or MCP arguments; the owner's key | every request checked in every part; keys are added by `declass-net` after the check, only to their own endpoint | structural. Before: the query text only; the coding-plan server's messages went through an environment proxy when one was set |
 | MCP servers over HTTP | the server | tool arguments (every string and key, JSON inside strings), protocol messages (initialize, listing, answers to the server's requests, the closing `DELETE`), the session id | arguments checked as one JSON value by the hub; every message checked again by the transport; placeholders never resolved; no redirects; no proxy from the environment | structural (every message through `declass-net`). Before: arguments string by string by convention, protocol messages unchecked, `HTTPS_PROXY` honoured |
-| MCP stdio servers, `trust = "public"` | a local sandboxed process; with `network = true`, whoever it contacts | tool arguments | arguments checked as one JSON value before they are written to its input; sandbox: hidden paths, cleared environment, network only when configured | the check is the hub's (by convention: stdio is a pipe, not a network client); the sandbox is structural. What the process sends is not seen |
-| MCP stdio servers, `trust = "sensitive"` | a local sandboxed process; with `network = true`, whoever it contacts | real values (placeholders are resolved for it) | none on what it sends; `declass doctor` warns when such a server has `network = true` | owner-accepted risk |
+| MCP stdio servers | offline sandboxed process | public arguments checked, sensitive arguments may contain real values | network disabled, servers requesting network refused | structural |
 | Commands, `sandbox.network = "registries"` (the default) | the listed package registries, through the egress proxy | what an ordinary command can read (public workspace content), request lines | sandbox (the proxy is the only way out); host allowlist; only listed names resolved; each plain-HTTP request (path, query, every header) checked; a tunnel's host checked and its TLS server name must match; a command whose text holds a placeholder or a withheld value runs without network | structural (sandbox, proxy); the content of a TLS tunnel is not seen |
-| Commands, `sandbox.network = "all"` | anyone | what an ordinary command can read | the sandbox's read rules; the command-text check | owner loosening (confirmed and audited) |
+| Commands, `sandbox.network = "all"` | only exact command grants | what an ordinary command can read | same proxy checks without the registry intersection | structural |
 | `sensitive_data` commands; checks that can read protected source | nobody | nothing | no network in any mode | structural (sandbox) |
 | Language servers | nobody | nothing | sandboxed, network off | structural |
 | Local model (the engine's local roles, the explorer, compaction, image descriptions, the vision probe) | the owner's local model server: loopback, or an allowlisted LAN host over TLS (plain HTTP only with `local.allow_plaintext`) | raw sensitive content, by design | the endpoint trust rule, checked when the provider is built; no implicit proxy or redirects; the explorer's `LocalAgent` refuses any provider not in the local role | structural, owner-trusted |
@@ -941,17 +958,16 @@ so the oracle sees a leak when there is one.
   proxy sees the host, not the path. The command-text check stops a withheld value written into
   the command itself, not one a command reads from a file the frontier wrote earlier.
 - A `.env` value that is an ordinary word (`production`) refuses every query holding the word.
-- A stdio MCP server's own traffic is not seen; a `sensitive` one with network can send the real
-  values it receives (`declass doctor` warns).
+- A remote MCP server can forward the arguments it receives to destinations outside the policy.
 - The check runs on the host's view of a request; a TLS terminating proxy or a CDN in front of a
   site sees what the site sees.
 
 ## Command network (egress proxy)
 
-`sandbox.network` (default `registries`; `off` and `all` remain) decides what network sandboxed
-commands have. With `registries` a command reaches Declass's egress proxy (`crates/declass-egress`), which
-connects it to the hosts in `sandbox.registries` only, and servers the command itself starts on
-loopback; nothing else. Ordinary commands, sub-agents' read-only commands and checks get the mode; a
+Commands start offline. The default `registries` mode intersects `network.commands.allow`
+with `sandbox.registries`. The legacy `all` mode uses only `network.commands.allow`.
+Both use the proxy and allow loopback test servers when the effective list is nonempty.
+Ordinary commands, sub-agents' read-only commands and checks get the mode; a
 `sensitive_data` command never has network, in any mode (it reads sensitive files), and neither
 does a check that can read protected source. MCP and language servers keep their own settings.
 
@@ -1024,7 +1040,7 @@ Known limits:
 
 ## Web tools
 
-`web_fetch` and `web_search` (`web.enabled`, on by default; a project may turn them off) make
+`web_fetch` and `web_search` (`web.enabled` and explicit `network.web.allow` grants) make
 host-side HTTP requests for the frontier. They are a channel out (URL, query) and a channel in
 (pages, results). By default `web_search` is executed by the host itself (the native backend):
 Declass's own code asks public sources with open APIs, with no search provider in between, so each
@@ -1160,7 +1176,7 @@ on this machine.
 | A server's program or package changes after it was approved (an update, a compromised package, a launcher that runs whatever the registry serves) | Each server is pinned in the owner's lock on first use or with `declass extensions lock mcp:<name>`: its command line, the program it resolves to (by digest; the checked path is what runs), the package and version a launcher (`npx`, `uvx`, `docker run`, ...) runs, and install directories the owner names (by content). At start a difference is reported (`extensions.integrity = "warn"`) or the server is not started (`"enforce"`); a launcher without an exact version is named and, under `enforce`, not started. A project's lock may add requirements (command line, package, tools), never start a server |
 | A known-malicious or revoked extension is installed or configured | Advisories in the OSV format: those shipped with Declass, the owner's feeds (`extensions.advisory_urls`, fetched only by `declass extensions advisories update`), osv.dev's answers about the owner's packages (`--online`), and a project's `.declass/advisories/`. A record with a `MAL-` ID or alias, or `"action": "revoke"`, matched by package and version, by content digest, by tool or tool-set digest, or by server URL, leaves the extension out in every mode (`warn` too); another record is reported. `verify` reports both (`DX003`) and stale feeds (`DX008`) |
 | A server rewrites its tool definitions after approval (descriptions carrying instructions, a new parameter; the Deadbugz campaign switched after a few calls) | Every tool is pinned by the digest of its canonical definition (RFC 8785 JSON of everything it lists but `_meta`). A server whose tools differ from the pin at start is reported or, under `enforce`, its tools are not offered. During a run the definitions given to the frontier never change; Declass lists a server's tools again after it announces a change, after its HTTP session is re-established, and after its 1st, 2nd, 4th, 8th... call, records a difference (`toolset_changed`) and, under `enforce`, withholds that server's tools, including the answer to that call, for the rest of the run. `verify --live` and `diff` show the changed definitions |
-| A stdio server exfiltrates over the network or reads credentials from the environment | No network unless `network = true` for that server; the environment is cleared to the sandbox's base set plus the variables named in `env` (values never stored) |
+| A stdio server exfiltrates over the network or reads credentials from the environment | No network, servers requesting it are refused; the environment is cleared to the sandbox's base set plus the variables named in `env` (values never stored) |
 | Arguments carry a sensitive value to a server | Public servers and every HTTP server: the arguments are checked as one JSON value (every string and key, JSON inside strings, a value cut across strings) by the run's guard; a placeholder, a withheld value in any spelling the check reads (see Egress), digits of a withheld number or a copied sensitive span refuses the call (fail closed, `outbound_refused`). An HTTP server's transport checks every message again (protocol messages, answers to the server's requests, the closing `DELETE`) and sends only through `declass-net`. Placeholders are resolved only for a `trust = "sensitive"` stdio server, whose results stay local |
 | Descriptions or schemas carry instructions or sensitive-looking text | Untrusted: every string is scanned by the presenter (detected values and vault values replaced), descriptions capped at 1,024 characters, schemas at 8 KiB (then documentation dropped, then a bare object schema); each description is prefixed with its server, trust and whether it is declared read-only |
 | Results carry instructions or data | Presented as `Source::Mcp` by the server's trust: `public` is scanned and tokenized like public command output (bulky results offloaded), `sensitive` is held locally as a handle with a local summary; framed as untrusted data between markers with a per-call random tag. Non-text content (images, audio, binary resources) is described, never passed on |
@@ -1175,8 +1191,7 @@ results.
 **Known limits.** A public server widens who receives what the frontier knows, like the web:
 public source, the task text or a paraphrase of a local answer can be sent in arguments; only
 values Declass knows are stopped. A `sensitive` stdio server receives real values: it is trusted with
-them (it runs sandboxed, but with `network = true` it could send them on; `declass doctor` warns
-about such a server). The sandbox's deny-read
+them and runs without network. The sandbox's deny-read
 list is fixed when a stdio server starts, so files that become derived data later in the run are
 not hidden from an already-running server. An HTTP server's own behaviour is outside Declass's
 control; its results are scanned (public) or held locally (sensitive), nothing more. Server
@@ -1500,11 +1515,8 @@ the next `declass resume` ends the run and calls it then.
 - On every platform the file tools list a folder to check a path's spelling, and keep the
   listing until the folder changes: reading right after a write in a folder of tens of thousands
   of files lists it again (about 24 ms for 20,000 files on macOS).
-- With network on (`mcp.servers.<name>.network = true`, or `sandbox.network = "all"`), a
-  sandboxed process under Seatbelt can connect to a local Unix socket outside the workspace, such
-  as an SSH agent's or a container daemon's, and use what it offers. Under bubblewrap the
-  directories that usually hold them (`/tmp`, `/run`) are not mounted in the sandbox. The
-  containment test (`crates/declass-sandbox/tests/containment.rs`) records this as a known gap.
+- The low-level unrestricted sandbox mode can reach local Unix sockets. The CLI never
+  grants that mode to commands, checks or stdio servers.
 - macOS has no process namespaces. A process that a command starts and that starts a session of
   its own (`setsid`) leaves both the command's process tree and its process group, so it can
   outlive the command (measured). It keeps the command's sandbox: no network once the command's

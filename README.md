@@ -72,6 +72,15 @@ For [CI and GitHub code scanning](docs/OPERATIONS.md#sarif-for-code-scanning), u
 
 ## Quick start
 
+Declass denies outbound connections until you grant exact destinations. This also applies to existing installations and loopback servers. Before setup, grant the endpoints you use. For example, for Ollama on this machine and an OpenAI API key, run the following in your project directory. Each command replaces the corresponding list.
+
+```sh
+declass config set network.local.allow '["127.0.0.1:11434"]' --confirm
+declass config set network.frontier.allow '["api.openai.com:443"]' --confirm
+```
+
+Skip the second command for local-only use. See [outbound network policy](docs/USAGE.md#outbound-network-policy) for other providers, web access, package installs and audit records.
+
 Start a session in your project directory.
 
 ```sh
@@ -83,6 +92,7 @@ Declass has no default models and sends nothing until you choose them. The first
 You can also sign in with a ChatGPT Plus or Pro plan. Run these commands in a terminal before starting your session.
 
 ```sh
+declass config set network.frontier.allow '["api.openai.com:443","auth.openai.com:443"]' --confirm
 declass login chatgpt                     # sign in with your browser and allow Declass to use your plan
 declass config preset chatgpt --confirm   # send the cloud model's requests through your plan
 ```
@@ -110,7 +120,7 @@ declass --goal "fix the failing export tests" --check 'npm test'
 
 - Ordinary code is sent to the cloud model as it is. Files that match your sensitive patterns (by default `.env*`, keys, `data/**`, CSVs, databases and logs) are not. The cloud model gets their structure (column names, value types, synthetic example rows) and can ask your local model specific questions about them.
 - Everything that goes out, including the local model's answers, is checked against the private values Declass has seen. Secrets and personal data are replaced with placeholders such as `⟨secret:URL_PASSWORD#1⟩`. The local model can't approve its own answers.
-- Commands run in an OS sandbox (Seatbelt on macOS, bubblewrap on Linux) with network access limited to package registries.
+- Commands run in an OS sandbox (Seatbelt on macOS, bubblewrap on Linux) with outbound networking off until the owner grants destinations through the proxy.
 - The Changes panel shows the diff. The Privacy panel shows each request and what was filtered from it. `declass audit show <run>` prints the full log, which is hash-chained so you can check it hasn't been altered.
 
 This doesn't make leaks impossible. Declass blocks known private values, and the local model also checks its answers for paraphrased details, but that check is a model's judgement, and an answer like "3 customers are overdue" still goes out by design. [What is and isn't covered](docs/SECURE_BY_DESIGN.md)

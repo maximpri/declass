@@ -98,11 +98,14 @@ pub(crate) fn stale(known: &Known, cfg: &declass_config::Config) -> Result<Optio
 }
 
 fn client() -> Result<declass_net::Client> {
-    declass_net::Client::new(declass_net::Options {
-        timeout: Some(Duration::from_secs(60)),
-        user_agent: Some(concat!("declass/", env!("CARGO_PKG_VERSION"))),
-        ..declass_net::Options::default()
-    })
+    declass_net::Client::new(
+        declass_net::Channel::Advisories,
+        declass_net::Options {
+            timeout: Some(Duration::from_secs(60)),
+            user_agent: Some(concat!("declass/", env!("CARGO_PKG_VERSION"))),
+            ..declass_net::Options::default()
+        },
+    )
     .map_err(|e| anyhow!("{e}"))
 }
 

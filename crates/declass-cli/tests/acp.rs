@@ -250,7 +250,7 @@ fn configured(e: &Env, f: &Frontier, approve: bool) {
     owner_config(
         e,
         &format!(
-            "[frontier]\nbase_url = \"http://127.0.0.1:{}/v1\"\nmodel = \"glm-5.3-flash\"\napi_key_env = \"ZAI_API_KEY\"\n\
+            "[network.frontier]\nallow=['127.0.0.1:{0}']\n[frontier]\nbase_url = \"http://127.0.0.1:{}/v1\"\nmodel = \"glm-5.3-flash\"\napi_key_env = \"ZAI_API_KEY\"\n\
              [local]\nenabled = false\n{}",
             f.port,
             if approve {

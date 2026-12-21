@@ -11,6 +11,9 @@ overview and evaluation procedure, see [the security guide](SECURE_BY_DESIGN.md)
 
 ## Commands
 
+Before setup or running a model, [grant the destinations you trust](#outbound-network-policy).
+Connections are denied by default, including after an upgrade.
+
 ```sh
 declass                            # the workspace: code in a conversation (hybrid mode by default)
 declass "fix the failing export"   # the same, with the first message given
@@ -703,25 +706,70 @@ other than an ordinary source or test file; with `all`, before every command and
 is returned to the model as a tool error, and every decision is in the run's audit log. A run with
 approval on and no terminal refuses to start. Details: [SECURITY.md](../SECURITY.md) (Oversight).
 
+### Outbound network policy
+
+**Upgrade step.** Every channel starts with an empty list, including on existing installations.
+Grant each destination in the owner config before setup, discovery or a run. The CLI needs
+`--confirm` to add grants. Each list replaces its previous value. A repository cannot grant
+access. Restart open sessions after a change. Review the settings with `declass privacy`.
+
+For example, this owner config grants just a local Ollama server and the OpenAI API.
+ChatGPT sign-in and token refresh also require `auth.openai.com:443` in the frontier list.
+Replace the example hosts with the ones you use.
+
+```toml
+[network]
+default = "deny"
+audit = true
+frontier.allow = ["api.openai.com:443"]
+local.allow = ["127.0.0.1:11434"]
+commands.allow = []
+web.allow = []
+mcp.allow = []
+advisories.allow = []
+```
+
+Use exact `host:port` entries, including default ports, with brackets for IPv6 such as
+`[::1]:8080`. Wildcards, URL paths and credentials are invalid. For a LAN model, grant its
+numeric address in both `network.local.allow` and `local.allowlist`. Prefer HTTPS or an SSH
+tunnel. Model endpoint trust checks still apply. A grant covers every path on that host and
+port, so only grant endpoints you trust. Top clearance further restricts runs to the local model.
+
+Optional grants each have a separate purpose.
+
+| Owner list | Applies to |
+|---|---|
+| `network.commands.allow` | Proxy hostnames and ports. The default registry filter also applies. |
+| `network.web.allow` | Fetches, redirect hops, web search sources and backends, including search over MCP. Private web addresses still need `web.allowlist_private`. |
+| `network.mcp.allow` | HTTP tool servers, including plugin servers. Stdio servers run offline. |
+| `network.advisories.allow` | Explicit advisory updates, including `api.osv.dev:443` for online package queries. |
+
+For example, allow Cargo registry downloads, then revoke them.
+
+```sh
+declass config set network.commands.allow '["index.crates.io:443","static.crates.io:443"]' --confirm
+declass config set network.commands.allow '[]'
+```
+
+Policy decisions are appended to the owner's `network-audit.jsonl` in the state directory
+(default `~/.local/state/declass`, or `$DECLASS_CONFIG_HOME/state` when overridden). Each
+entry records time, process, channel, stage, port, decision and the approved destination or
+a digest of a denied destination. A request can have separate lookup and send decisions.
+Permission to attempt a connection does not establish that a transfer succeeded. See the
+run audit for further checks and proxy outcomes. Audit write failures block transmission.
+
 ### Command networking and troubleshooting
 
-**Network for commands** (`sandbox.network`; default `registries`): commands reach the package
-registries in `sandbox.registries` through Declass's egress proxy, so `npm install`, `cargo add`,
-`pip install`, `go get` and the like work; the defaults are crates.io, npm (and yarn's mirror),
-PyPI, the Go module proxy and checksum database, Maven Central, the Gradle plugin portal, RubyGems
-and GitHub's download hosts (release assets and source archives; not github.com, which also takes
-pushes). Any other host is refused, and the command's output ends with what was refused
-(`[sandbox] the egress proxy refused: example.com:443 ...`). A server a command starts on
-localhost is reachable from the same command (under bubblewrap on any port; on macOS on the usual
-development ports, 3000-3099, 4000-4099, 5000-5099, 5173-5199, 7000-7099, 8000-8099, 9000-9099
-and a few others, when nothing on your machine already listens there, so a test server on a
-random port needs `all` there). `"off"` gives commands no network; `"all"` gives them all of it
-(`declass config set sandbox.network '"all"' --confirm`). Whatever the mode, a `sensitive_data`
+**Network for commands** is off with no grants. With `sandbox.network = "registries"`,
+the egress proxy permits only the intersection of `network.commands.allow` and
+`sandbox.registries`. The legacy `"all"` setting drops the registry filter and keeps the
+exact grants and proxy. The `"off"` setting always disables networking. With a proxy,
+commands can also use their own loopback test servers on supported development ports.
+Whatever the mode, a `sensitive_data`
 command has no network, nor does a check that can read protected source. Add a registry (owner
 config only; adding asks for `--confirm`, removing does not):
 `declass config set sandbox.registries '["registry.npmjs.org", "npm.pkg.github.com"]' --confirm`
-(host names, `*.domain`, optionally `:port`; without a port 443 and 80). A registry on a private
-address (an intranet mirror) is refused; use `all` for it. Package caches are kept per run in its
+(host names, `*.domain`, optionally `:port`; without a port 443 and 80). The proxy refuses registries on private addresses in every mode. Package caches are kept per run in its
 scratch directory (npm, pip and the others download again in a new run; cargo reuses the crates
 your own `~/.cargo` holds, which commands can read but never write). Commands cannot read the
 credential stores in your home directory (`~/.npmrc`, `~/.cargo/credentials.toml`, `~/.ssh`,
@@ -767,7 +815,7 @@ and protected paths keep their existing restrictions. See Images below.
 
 ### Web tools and search
 
-**Web tools** (`web.*` settings; on by default): the frontier gets `web_fetch` (a public page
+**Web tools** require `web.enabled` and at least one grant in `network.web.allow`. When enabled, the frontier gets `web_fetch` (a public page
 as text; HTML is converted with links kept; `start_line`/`end_line` read part of a long page) and
 `web_search` (title, URL, snippet and source per result). Requests are made by the host, never by commands
 (commands' own network is `sandbox.network`, below): `GET` only (a search backend's own API may `POST`),
@@ -905,8 +953,7 @@ tools).
 [native plugin](EXTENSIONS.md#optional-mcp-tool-servers)): Declass's
 own Model Context Protocol client (stdio and streamable HTTP) starts each enabled server at run
 start and offers its tools as `mcp__<server>__<tool>`. A stdio server runs in the command sandbox
-(same hidden paths as commands, the workspace as working directory, no network unless `network =
-true`, only the environment variables named in `env`); an HTTP server is reached from the host
+(same hidden paths as commands, the workspace as working directory, no network, only the environment variables named in `env`); an HTTP server is reached from the host
 (`https`, or `http` to loopback; credentials by variable name in `headers_env`). Like every
 sandboxed process, a stdio server cannot read the credential stores in your home directory
 (`~/.ssh`, `~/.aws`, `~/.kube`, `~/.config/gh`, `~/.npmrc` and the rest of the list in
@@ -919,10 +966,11 @@ launcher runs, and every tool definition); a change is reported, or the server i
 
 ```toml
 [mcp.servers.everything]                  # a stdio server
-command = "npx"
-args = ["-y", "@modelcontextprotocol/server-everything"]
-network = true                            # npx downloads the package
-env = ["npm_config_cache"]                # e.g. npm_config_cache=.npm-cache (inside the workspace)
+command = "/usr/local/bin/mcp-server-everything"  # preinstalled
+network = false                          # true prevents startup
+
+[network.mcp]
+allow = ["mcp.example.com:443"]
 
 [mcp.servers.tickets]                     # a remote server
 url = "https://mcp.example.com/mcp"

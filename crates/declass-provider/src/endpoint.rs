@@ -9,6 +9,7 @@ use crate::error::{ErrorKind, ProviderError};
 #[derive(Debug, Clone)]
 pub struct ApprovedEndpoint {
     url: reqwest::Url,
+    pub(crate) channel: declass_network::Channel,
 }
 
 impl ApprovedEndpoint {
@@ -38,7 +39,11 @@ impl ApprovedEndpoint {
         {
             check_local_endpoint(url.as_str(), allowlist, *allow_plaintext)?;
         }
-        Ok(Self { url })
+        let channel = match role {
+            crate::Role::Local { .. } => declass_network::Channel::Local,
+            crate::Role::Frontier => declass_network::Channel::Frontier,
+        };
+        Ok(Self { url, channel })
     }
 
     pub fn as_str(&self) -> &str {

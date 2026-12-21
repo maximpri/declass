@@ -88,7 +88,7 @@ fn var(env: &dyn Fn(&str) -> Option<String>, name: &str) -> Option<String> {
 /// backend that cannot be used leaves `web_search` out with a warning;
 /// `web_fetch` is still offered.
 pub fn access(cfg: &Config, frontier: Option<Frontier<'_>>, ws: &Path) -> Result<Option<Arc<Web>>> {
-    if !cfg.bool("web.enabled")? {
+    if !cfg.bool("web.enabled")? || cfg.list("network.web.allow")?.is_empty() {
         return Ok(None);
     }
     let allowlist = Allowlist::parse(&cfg.list("web.allowlist_private")?)

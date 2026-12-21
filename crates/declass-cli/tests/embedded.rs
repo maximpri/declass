@@ -12,6 +12,9 @@
 //! with a chain head the subscriber was told of; and `doctor` adds the check
 //! and names the product and the Declass it is built on.
 
+#[path = "support/network.rs"]
+mod network;
+
 use declass_agent::embed::{
     Appended, AuditSubscriber, EndHook, EndReport, Hooks, PolicyFile, Recorded,
 };
@@ -211,6 +214,7 @@ fn env() -> Env {
 
 /// The embedded command line (this binary as the child) or `declass` itself.
 fn command(e: &Env, embedded: bool, args: &[&str]) -> Command {
+    network::frontier(&e.home, args);
     let mut c = if embedded {
         let mut c = Command::new(std::env::current_exe().unwrap());
         c.env(CHILD, "1")

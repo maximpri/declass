@@ -112,7 +112,16 @@ impl Transport {
         headers: &[(String, String)],
         guard: declass_boundary::third_party::Guard,
     ) -> Result<Self, McpError> {
-        http::Http::new(url, headers, guard).map(Transport::Http)
+        http::Http::new(declass_net::Channel::Mcp, url, headers, guard).map(Transport::Http)
+    }
+
+    /// The search backend speaks MCP, but is a web destination.
+    pub fn web_search(
+        url: &str,
+        headers: &[(String, String)],
+        guard: declass_boundary::third_party::Guard,
+    ) -> Result<Self, McpError> {
+        http::Http::new(declass_net::Channel::Web, url, headers, guard).map(Transport::Http)
     }
 
     async fn request(&mut self, id: u64, message: &Value) -> Result<Value, McpError> {

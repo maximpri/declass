@@ -59,7 +59,7 @@ if grep -q "declass-provider" crates/declass-agent/Cargo.toml; then
 fi
 
 step "egress by construction"
-# Three places in the product open connections or resolve names (SECURITY.md,
+# Three places in the product open connections (SECURITY.md,
 # Egress): declass-net, the one client for third parties (web pages, search
 # sources, MCP servers over HTTP), which sends only requests the boundary
 # checked; declass-provider, the frontier and local-model client, which the agent
@@ -67,15 +67,16 @@ step "egress by construction"
 # upstream connection in declass-egress (commands' listed registries). Allowlisted
 # as well: declass-evals, the evaluation harness (it drives declass as a black box and
 # runs its own leak proxy), and test code (tests/, examples/, benches/, test
-# support modules). Anything else must go through declass-net.
+# support modules). The shared DNS resolver may use only the resolver API.
 net='\breqwest::|\buse reqwest\b|\bhyper(_util)?::|\bureq::|\bisahc::|\bsurf::|\battohttpc::|TcpStream::connect|\bUdpSocket\b|\blookup_host\b|\bto_socket_addrs\b|\bsocket2::|getaddrinfo'
 hits=$( { grep -rnE "$net" crates --include='*.rs' \
             | grep -vE '^crates/[^/]+/(tests|examples|benches)/' \
             | grep -vE '^crates/(declass-net|declass-provider/src|declass-evals)/' \
+            | grep -vE '^crates/declass-network/src/dns\.rs:[0-9]+:(use reqwest::dns::| +let addresses: Vec<_> = tokio::net::lookup_host\()' \
             | grep -vE '^crates/declass-egress/src/lib\.rs:' \
             | grep -vE '/src/(tests|mock|mock_http)\.rs:';
           grep -nE '^(reqwest|hyper|hyper-util|ureq|isahc|surf|attohttpc|socket2|trust-dns-resolver|hickory-resolver)\b' crates/*/Cargo.toml \
-            | grep -vE '^crates/(declass-net|declass-provider|declass-evals)/Cargo\.toml:'; } || true)
+            | grep -vE '^crates/(declass-net|declass-network|declass-provider|declass-evals)/Cargo\.toml:'; } || true)
 if [ -n "$hits" ]; then
     echo "networking outside declass-net, declass-provider and the egress proxy:" >&2
     echo "$hits" >&2

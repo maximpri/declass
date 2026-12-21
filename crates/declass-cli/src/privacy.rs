@@ -60,6 +60,7 @@ pub(crate) struct Report {
     scope: &'static str,
     complete: bool,
     destinations: Vec<Destination>,
+    network_grants: std::collections::BTreeMap<&'static str, Vec<String>>,
     command_network: String,
     command_registries: Vec<String>,
     web_enabled: bool,
@@ -426,7 +427,18 @@ pub(crate) fn collect(
     let top = mode == Mode::TopClearance;
     let local_url = cfg.str("local.base_url")?;
     let frontier_url = cfg.str("frontier.base_url")?;
-    let destinations = vec![
+    let mut network_grants = std::collections::BTreeMap::new();
+    for channel in declass_network::Channel::ALL {
+        network_grants.insert(channel.key(), cfg.list(channel.key())?);
+    }
+    let granted = |key: &str, origin: &str| {
+        declass_network::authority(origin).is_some_and(|target| {
+            network_grants[key]
+                .iter()
+                .any(|s| s.eq_ignore_ascii_case(&target))
+        })
+    };
+    let mut destinations = vec![
         endpoint(
             local_override.unwrap_or(&local_url),
             Role::Local {
@@ -441,6 +453,17 @@ pub(crate) fn collect(
             !top,
         ),
     ];
+    for d in &mut destinations {
+        if d.admitted
+            && !d
+                .origin
+                .as_ref()
+                .is_some_and(|url| granted(&format!("network.{}.allow", d.role), url))
+        {
+            d.admitted = false;
+            d.trust = "blocked by network policy";
+        }
+    }
     let mut mcp = crate::mcp::configured(cfg)
         .into_iter()
         .map(|(name, server)| match server {
@@ -482,6 +505,16 @@ pub(crate) fn collect(
                 enabled: !(top && network),
                 valid: true,
             });
+        }
+    }
+    for server in &mut mcp {
+        if server.network
+            && !server
+                .origin
+                .as_ref()
+                .is_some_and(|url| granted("network.mcp.allow", url))
+        {
+            server.enabled = false;
         }
     }
     let exceptions = declass_config::REGISTRY
@@ -543,25 +576,23 @@ pub(crate) fn collect(
         warnings
             .push("The selected mode or local PII checks require an enabled local model.".into());
     }
-    let command_network = if top {
-        "off".into()
-    } else {
-        cfg.str("sandbox.network")?
-    };
-    if command_network == "all" {
-        warnings.push("Commands have unrestricted network access.".into());
-    }
-    let mut command_registries = if command_network == "registries" {
-        cfg.list("sandbox.registries")?
-    } else {
+    let command_registries = if top {
         Vec::new()
+    } else {
+        crate::egress::registries(cfg).unwrap_or_else(|_| {
+            inventory.complete = false;
+            warnings.push("Command registry rules are invalid.".into());
+            Vec::new()
+        })
     };
-    if declass_egress::Hosts::parse(&command_registries).is_err() {
-        inventory.complete = false;
-        command_registries.clear();
-        warnings.push("Command registry rules are invalid.".into());
+    let command_network = if command_registries.is_empty() {
+        "off"
+    } else {
+        "registries"
     }
-    let web_enabled = !top && cfg.bool("web.enabled")?;
+    .into();
+    let web_enabled =
+        !top && cfg.bool("web.enabled")? && !network_grants["network.web.allow"].is_empty();
     let mut web_private_hosts = if web_enabled {
         cfg.list("web.allowlist_private")?
     } else {
@@ -574,7 +605,10 @@ pub(crate) fn collect(
     }
     let search_origins = if web_enabled {
         match search_origins(cfg, ws, frontier_override.unwrap_or(&frontier_url)) {
-            Ok(origins) => origins,
+            Ok(origins) => origins
+                .into_iter()
+                .filter(|url| granted("network.web.allow", url))
+                .collect(),
             Err(_) => {
                 inventory.complete = false;
                 warnings.push("Search destination selection is invalid.".into());
@@ -590,11 +624,12 @@ pub(crate) fn collect(
         scope: "Path-policy preview, including ignored files. Workspace file contents are not scanned; local classification and plugin metadata are read. No network requests are made. Content checks run when Declass uses a file. Excluded directories are not inventoried.",
         complete: inventory.complete,
         destinations,
+        network_grants,
         command_network,
         command_registries,
         web_enabled,
         web_fetch: if web_enabled {
-            "public HTTP(S) hosts selected at runtime, plus the explicit private-host allowlist; metadata addresses refused"
+            "only network.web.allow destinations passing the web address checks"
         } else {
             "disabled"
         },
@@ -614,6 +649,12 @@ impl Report {
             format!("Privacy · {} · {} paths", self.mode, self.files.len()),
             self.scope.into(),
         ];
+        lines.push("Outbound policy · deny by default · audit required".into());
+        for (key, grants) in &self.network_grants {
+            if !grants.is_empty() {
+                lines.push(format!("{key} = {}", grants.join(", ")));
+            }
+        }
         for d in &self.destinations {
             let enabled = if d.enabled { "enabled" } else { "disabled" };
             lines.push(if d.trust == NOT_SET_UP {
@@ -811,7 +852,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let cfg = config(
             temp.path(),
-            "[web.search]\nbackend = 'wikipedia'\n[extensions]\nplugins_enabled = false\n",
+            "[network.web]\nallow=['en.wikipedia.org:443']\n[network.commands]\nallow=['crates.io:443']\n[web.search]\nbackend = 'wikipedia'\n[extensions]\nplugins_enabled = false\n",
         );
         let passthrough = collect(temp.path(), &cfg, Mode::Passthrough, None, None).unwrap();
         assert!(!passthrough.destinations[0].enabled);

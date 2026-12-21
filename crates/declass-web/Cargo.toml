@@ -17,6 +17,7 @@ workspace = true
 # by the agent's presenter. `declass-mcp` is the client for the GLM Coding Plan's
 # search server.
 [dependencies]
+declass-network.workspace = true
 declass-boundary.workspace = true
 declass-mcp.workspace = true
 declass-net.workspace = true
@@ -26,11 +27,11 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 url = "2"
-ipnet = "2"
 # Stack Exchange compresses every reply; already in the tree (through png).
 flate2 = "1"
 
 [dev-dependencies]
+declass-network = { workspace = true, features = ["test-support"] }
 tokio.workspace = true
 futures-util.workspace = true
 tempfile = "3"
