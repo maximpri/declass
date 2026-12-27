@@ -55,6 +55,13 @@ pub struct AuditRecord {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum AuditEvent {
+    /// Signed policy in force. No paths, destinations, or policy values.
+    MachinePolicy {
+        policy_sha256: String,
+        signer_sha256: Vec<String>,
+        valid_from: i64,
+        expires_at: i64,
+    },
     /// Finish-time security review: counts and fixed rule ids, never code,
     /// file paths, hashes of private content, or the local model's prose.
     SecurityReview {
@@ -503,6 +510,7 @@ pub enum AuditEvent {
 impl AuditEvent {
     pub fn kind(&self) -> &'static str {
         match self {
+            AuditEvent::MachinePolicy { .. } => "machine_policy",
             AuditEvent::SecurityReview { .. } => "security_review",
             AuditEvent::SecurityReviewAborted { .. } => "security_review_aborted",
             AuditEvent::Plan { .. } => "plan",

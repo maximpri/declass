@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Managed by the endpoint administrator. Supply public keys without comments.
+schema = 1
+name = "restricted-workstation"
+minimum_version = 1
+profile = "restricted-local"
+quorum = 2
+signers = [
+  "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJzING5bTiURWi8xKbr8AIRszI8y+7cGwanhqKk8zF/5",
+  "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIQ7g5ae8u53/tYjjIdZ58S5K4W2YvTZpQeKBS14a/Ir",
+]

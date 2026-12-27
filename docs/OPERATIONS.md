@@ -1,5 +1,10 @@
 # Operating Declass with retained audit evidence
 
+On managed endpoints, [check the installed policy](MANAGED_POLICY.md#enroll-through-device-management)
+and monitor the expected trust and policy digests. The `machine_policy` audit event records
+the policy and signing key digests and validity period for a run or scan. New network decisions
+also include the policy digest. The separate network log remains local to the owner.
+
 Declass keeps run data, audit logs and integrity anchors on the operator's machine.
 These commands support local retention review, content-free audit exports and
 health checks for an existing monitoring system. They do not contact a model or

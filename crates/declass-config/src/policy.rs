@@ -6,7 +6,7 @@
 //! layout, after checking it however it must: [`PolicyFile`] reads an
 //! unsigned local file; an embedding program may verify a signature, an
 //! expiry or who issued it. An optional `[policy]` table names the policy
-//! (`name`, `version`) and lists the keys it `required`s.
+//! (`name`, `version`), lists fixed keys and can bound its lifetime.
 //!
 //! Every setting the policy holds bounds every other layer (owner file,
 //! project file, `declass config set`, presets, command-line overrides):
@@ -42,6 +42,14 @@ pub struct PolicyMeta {
     pub version: String,
     /// SHA-256 of the policy text as loaded. Set when loaded.
     pub sha256: String,
+    /// Whole Unix seconds, inclusive start and exclusive expiry.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub valid_from: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<i64>,
+    /// Digests of distinct signing keys verified by the source.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub signer_sha256: Vec<String>,
 }
 
 impl PolicyMeta {
@@ -129,11 +137,20 @@ pub struct Policy {
 impl Policy {
     /// Parses and validates a policy: every key is a registered setting (or
     /// an instance of a template setting) with a valid value, the `[policy]`
-    /// table holds only `name`, `version` and `required`, and every required
+    /// table holds only metadata, validity dates and `required`, and every required
     /// key has a value.
     pub fn parse(text: &str, mut meta: PolicyMeta) -> Result<Self, PolicyError> {
         let origin = meta.origin.clone();
         let bad = |reason: String| PolicyError::new(&origin, reason);
+        let timestamp = |s: &str| {
+            time::OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339)
+                .ok()
+                .filter(|t| t.nanosecond() == 0)
+                .map(|t| t.unix_timestamp())
+                .ok_or_else(|| {
+                    bad("policy dates must be RFC 3339 timestamps in whole seconds".into())
+                })
+        };
         let mut table: toml::Table = toml::from_str(text).map_err(|e| bad(e.to_string()))?;
         let mut required = BTreeSet::new();
         if let Some(head) = table.remove("policy") {
@@ -144,6 +161,8 @@ impl Policy {
                 match (k.as_str(), v) {
                     ("name", Value::String(s)) => meta.name = s,
                     ("version", Value::String(s)) => meta.version = s,
+                    ("valid_from", Value::String(s)) => meta.valid_from = Some(timestamp(&s)?),
+                    ("expires_at", Value::String(s)) => meta.expires_at = Some(timestamp(&s)?),
                     ("required", Value::Array(keys)) => {
                         for key in keys {
                             let Value::String(key) = key else {
@@ -154,10 +173,27 @@ impl Policy {
                     }
                     (k, _) => {
                         return Err(bad(format!(
-                            "policy.{k}: the [policy] table holds name, version and required (as text, text and a list)"
+                            "policy.{k}: expected name, version, valid_from, expires_at (strings) or required (a list)"
                         )));
                     }
                 }
+            }
+        }
+        match (meta.valid_from, meta.expires_at) {
+            (Some(start), Some(end)) => {
+                let now = time::OffsetDateTime::now_utc().unix_timestamp();
+                if start >= end {
+                    return Err(bad("invalid policy validity interval".into()));
+                }
+                if !(start..end).contains(&now) {
+                    return Err(bad("policy is expired or not yet valid".into()));
+                }
+            }
+            (None, None) => {}
+            _ => {
+                return Err(bad(
+                    "set both policy.valid_from and policy.expires_at".into()
+                ));
             }
         }
         let mut flat = Vec::new();
@@ -173,7 +209,9 @@ impl Policy {
                 .ok_or_else(|| bad(format!("unknown setting {key}")))?;
             let v = migrate(&key, v).0;
             validate(s, &v).map_err(|e| bad(e.to_string()))?;
-            values.insert(key, v);
+            if values.insert(key.clone(), v).is_some() {
+                return Err(bad(format!("duplicate policy setting {key}")));
+            }
         }
         if let Some(missing) = required.iter().find(|k| !values.contains_key(*k)) {
             return Err(bad(format!(

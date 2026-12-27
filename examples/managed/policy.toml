@@ -1,0 +1,70 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Replace the two dates, model and endpoint before signing. No credentials here.
+[policy]
+name = "restricted-workstation"
+version = "1"
+valid_from = "REPLACE_START_UTC"
+expires_at = "REPLACE_END_UTC"
+
+[clearance]
+required = "top"
+
+[frontier]
+allow_passthrough = false
+
+[local]
+base_url = "http://127.0.0.1:11434/v1"
+model = "approved-local-coder"
+allowlist = []
+allow_plaintext = false
+
+# Each list limits the owner's independently granted destinations.
+[network]
+local.allow = ["127.0.0.1:11434"]
+frontier.allow = []
+commands.allow = []
+web.allow = []
+mcp.allow = []
+advisories.allow = []
+
+[sandbox]
+network = "off"
+
+[oversight]
+approve = "all"
+autorun_triggers = "ask"
+build_triggers = "ask"
+on_injection = "approve"
+
+[git]
+commit = "off"
+
+[review]
+enabled = true
+block_high = true
+block_incomplete = true
+external = false
+frontier = false
+
+[sensitivity]
+detect_secrets = true
+detect_pii = true
+detect_entropy = true
+command_output_sensitive = true
+raw_ok_commands = []
+
+[extensions]
+plugins_enabled = false
+skills_enabled = false
+
+[web]
+enabled = false
+
+[mcp]
+enabled = false
+
+[lsp]
+enabled = false
+
+[subagents]
+enabled = false

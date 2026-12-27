@@ -82,3 +82,39 @@ async fn defaults_leave_runs_unchanged_and_missing_local_does_not_veto_rules() {
         assert_eq!(f.run_dir.join("security-review.json").exists(), enabled);
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn incomplete_inventory_blocks_finish_without_a_finding() {
+    let mut f = Fixture::with(
+        "review-coverage",
+        "Review changes",
+        Local::Cooperative,
+        Options {
+            no_local: true,
+            ..Options::default()
+        },
+    );
+    f.cfg.review.enabled = true;
+    f.cfg.review.block_incomplete = true;
+    f.script(vec![
+        Step::Call(
+            "write_file",
+            json!({"path":"note.txt","content":"ordinary text"}),
+        ),
+        Step::Call("finish", json!({"summary":"done"})),
+        Step::Call("finish", json!({"summary":"done"})),
+    ]);
+    let end = f.run().await;
+    assert!(matches!(end, Terminal::Failed { .. }), "{end:?}");
+    let report: Value =
+        serde_json::from_slice(&std::fs::read(f.run_dir.join("security-review.json")).unwrap())
+            .unwrap();
+    assert_eq!(report["findings"], json!([]));
+    assert_eq!(report["blocked"], true);
+    assert_eq!(report["incomplete"], true);
+    assert!(
+        f.bodies()
+            .iter()
+            .any(|b| String::from_utf8_lossy(b).contains("review.block_incomplete"))
+    );
+}

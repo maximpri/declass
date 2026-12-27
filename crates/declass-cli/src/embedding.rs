@@ -4,8 +4,8 @@
 //! subscribers and end hooks of `declass_agent::embed`, the product name and
 //! version it reports, and checks of its own in `declass doctor`.
 //!
-//! `declass` itself is [`crate::main_with`] with [`Embedding::default`]: no
-//! policy, no hooks, no extra checks, and `declass` as the product. Every
+//! `declass` itself is [`crate::main_with`] with [`Embedding::standalone`]:
+//! machine enrollment, no hooks, no extra checks, and `declass` as the product. Every
 //! command composes runs and sessions the same way with or without them.
 
 use crate::doctor::Check;
@@ -37,6 +37,11 @@ impl std::fmt::Debug for Embedding {
 }
 
 impl Embedding {
+    /// The shipping CLI uses the fixed-path, signed machine policy source.
+    pub fn standalone() -> Self {
+        Self::default().with_policy(Arc::new(crate::managed::Machine::default()))
+    }
+
     /// An embedding that reports itself as `product` and adds nothing else yet.
     pub fn new(product: Product) -> Self {
         Self {

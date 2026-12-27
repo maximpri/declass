@@ -22,6 +22,16 @@ The cloud model can ask questions about those files. Declass checks the answers 
 
 For example, the cloud model can fix a billing export using column names and a count of inactive customers. The raw customer rows stay with the local model. Summaries can still reveal information, and detectors can miss unfamiliar formats. [Understand the privacy limits](docs/SECURE_BY_DESIGN.md) before using real data.
 
+## Evaluate a managed deployment
+
+The development branch supports [signed machine policies](docs/MANAGED_POLICY.md).
+The restricted local profile requires two distinct signing keys, pins one loopback model,
+requires operator approval for commands and writes, and blocks completion when the built-in
+review finds a confirmed high-severity issue or has incomplete coverage.
+
+For a pilot with synthetic data, [compare six alternatives and review the acceptance tests](docs/SECURITY_COMPARISON.md).
+Device management, model hosting and independent log retention remain the operator's responsibility.
+
 ## Install
 
 On macOS or Linux with ARM64 or x86-64, run the installer in a terminal.
@@ -170,6 +180,8 @@ declass run "fix the export"            # run once without a conversation
 declass acp                             # be an editor's agent over ACP (experimental)
 declass exposure                        # show what an agent could send from this repo (offline)
 declass privacy                         # show what's sensitive and where requests go
+declass policy check --json             # verify signed machine policy offline
+declass scan --rules-only --summary --fail-on-high --fail-on-incomplete
 declass audit show RUN_ID               # inspect requests sent to the cloud
 declass recover RUN_ID                  # list file conflicts before deciding what to keep
 declass doctor                          # check your setup

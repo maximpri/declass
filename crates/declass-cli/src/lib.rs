@@ -2,8 +2,8 @@
 //! Declass command-line interface. This is the composition root: the only place
 //! providers are constructed, and it hands the agent a gated frontier.
 //!
-//! The `declass` binary is [`main_with`] with nothing embedded
-//! ([`Embedding::default`]). A program that embeds Declass (ARCHITECTURE.md §13,
+//! The `declass` binary is [`main_with`] with [`Embedding::standalone`].
+//! A program that embeds Declass (ARCHITECTURE.md §13,
 //! "Embedding Declass") calls it with its own [`Embedding`] — a policy layer,
 //! audit subscribers and end hooks, its product name and version, extra
 //! `declass doctor` checks — and gets every command of `declass`, composed the same
@@ -51,6 +51,7 @@ mod images;
 mod integrity;
 mod login;
 mod lsp;
+mod managed;
 mod mcp;
 mod operations;
 mod overrides;
@@ -156,6 +157,11 @@ impl Mode {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Verify signed machine policy offline.
+    Policy {
+        #[command(subcommand)]
+        action: managed::Action,
+    },
     /// Discover and inspect portable SKILL.md workflows.
     Skills {
         #[command(subcommand)]
@@ -474,6 +480,10 @@ fn workspace(cli: &Cli) -> Result<PathBuf> {
 /// program's policy layer when it has one (a policy that fails to load or
 /// verify is an error: nothing runs without it).
 fn load_config(ws: &Path, emb: &Embedding) -> Result<Config> {
+    load_with_notes(ws, emb, true)
+}
+
+fn load_with_notes(ws: &Path, emb: &Embedding, notes: bool) -> Result<Config> {
     if let Err(e) = declass_boundary::audit::settings::recover(
         &declass_config::owner_config_path(),
         &config_audit_path(),
@@ -486,14 +496,20 @@ fn load_config(ws: &Path, emb: &Embedding) -> Result<Config> {
         emb.policy_source(),
     )?;
     let mut policy = declass_network::Policy::new(declass_config::owner_state_dir());
+    if let Some(p) = cfg.policy() {
+        let meta = p.meta();
+        policy.bind(&meta.sha256, meta.valid_from.zip(meta.expires_at));
+    }
     for channel in declass_network::Channel::ALL {
         policy
             .set(channel, cfg.list(channel.key())?)
             .map_err(anyhow::Error::msg)?;
     }
     declass_network::install(policy).map_err(anyhow::Error::msg)?;
-    for note in &cfg.notes {
-        eprintln!("warning: {note}");
+    if notes {
+        for note in &cfg.notes {
+            eprintln!("warning: {note}");
+        }
     }
     Ok(cfg)
 }
@@ -969,7 +985,7 @@ async fn execute(
             .map_err(|e| eprintln!("warning: audit log not opened: {e:#}"))
             .ok(),
     };
-    // `declass` itself embeds nothing, so it adds no hooks (see ARCHITECTURE.md,
+    // The standalone binary adds no hooks (see ARCHITECTURE.md,
     // "Embedding Declass").
     let summary = declass_agent::conclude_with(
         &run_dir,
@@ -1210,6 +1226,7 @@ async fn prepare(
         mode: manifest.mode.as_str().to_owned(),
         boundary: manifest.mode != Mode::Passthrough,
     });
+    managed::record(cfg, frontier.audit())?;
     if let Some(event) = trust {
         frontier.audit().record(event);
     }
@@ -1528,7 +1545,7 @@ pub(crate) fn workspace_settings(ws: &Path, emb: &Embedding) -> declass_tui::wor
 
 /// Runs `declass`'s command line (from the process's arguments) with what
 /// `embedding` adds, and returns the exit code the process should end with:
-/// the `declass` binary is `main_with(Embedding::default())`.
+/// the `declass` binary is `main_with(Embedding::standalone())`.
 ///
 /// It builds its own asynchronous runtime, so it must not be called from
 /// inside one. Every command behaves as in `declass` itself: the same exit codes
@@ -1633,6 +1650,7 @@ async fn dispatch(args: Vec<OsString>, emb: &Embedding) -> Result<i32> {
 command are for a session (`declass` alone); give a command its own options after its name"
     );
     match command {
+        Cmd::Policy { action } => managed::run(action),
         Cmd::Skills { action } => {
             extensions::show(
                 &ws,

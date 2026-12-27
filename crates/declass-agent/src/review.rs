@@ -21,6 +21,7 @@ const REPORT: &str = "security-review.json";
 pub struct Settings {
     pub enabled: bool,
     pub block_high: bool,
+    pub block_incomplete: bool,
     pub max_candidates: usize,
     pub local_open: bool,
     pub rules_only: bool,
@@ -37,6 +38,7 @@ impl Default for Settings {
         Self {
             enabled: false,
             block_high: false,
+            block_incomplete: false,
             max_candidates: 16,
             local_open: false,
             rules_only: false,
@@ -238,6 +240,7 @@ struct Report {
     unsupported_changes: usize,
     excluded_directories: usize,
     incomplete: bool,
+    coverage_gaps: BTreeSet<&'static str>,
     local_reviewed: usize,
     local_unavailable: usize,
     frontier_reviewed: usize,
@@ -255,6 +258,10 @@ struct Report {
 #[derive(Debug)]
 pub struct Reviewed {
     pub blocked: bool,
+    pub incomplete: bool,
+    pub confirmed_high: usize,
+    pub coverage_gaps: BTreeSet<&'static str>,
+    pub excluded_directories: usize,
     pub text: String,
 }
 
@@ -513,7 +520,8 @@ pub(crate) async fn finish(
         changed_files: 0,
         unsupported_changes: 0,
         excluded_directories: current.excluded_directories,
-        incomplete: base.snapshot.incomplete || current.incomplete,
+        incomplete: false,
+        coverage_gaps: BTreeSet::new(),
         local_reviewed: 0,
         local_unavailable: 0,
         frontier_reviewed: 0,
@@ -526,6 +534,10 @@ pub(crate) async fn finish(
         findings: Vec::new(),
         reviewed_files: BTreeMap::new(),
     };
+    if base.snapshot.incomplete || current.incomplete {
+        report.coverage_gaps.insert("inventory");
+    }
+    let mut high_count = 0;
     let mut context_budget = settings.max_candidates.min(declass_review::MAX_CANDIDATES);
     let mut second_budget = settings
         .max_second_candidates
@@ -551,7 +563,9 @@ pub(crate) async fn finish(
     )
     .await;
     report.external_unavailable = external.unavailable;
-    report.incomplete |= external.unavailable > 0;
+    if external.unavailable > 0 {
+        report.coverage_gaps.insert("external_scanner");
+    }
     for path in paths {
         if stopped() {
             return Err("security review interrupted or out of time".into());
@@ -571,9 +585,12 @@ pub(crate) async fn finish(
                 .reviewed_files
                 .insert(path.clone(), new.digest.clone());
         }
-        if !declass_review::supported(extension(path)) && extra.is_none() {
+        if !declass_review::supported(extension(path)) {
             report.unsupported_changes += 1;
-            continue;
+            report.coverage_gaps.insert("unsupported_format");
+            if extra.is_none() {
+                continue;
+            }
         }
         let source = new.and_then(|f| f.source.as_deref()).unwrap_or("");
         let old_source = old.and_then(|f| f.source.as_deref()).unwrap_or("");
@@ -608,15 +625,18 @@ pub(crate) async fn finish(
             report.external_candidates += extra.len();
             scan.candidates.extend(extra.iter().cloned());
         }
-        report.incomplete |= scan.incomplete;
+        if scan.incomplete {
+            report.coverage_gaps.insert("rule_analysis");
+        }
         for mut candidate in scan.candidates {
             let confirmed_high = candidate.confirmed && candidate.severity == Severity::High;
+            high_count += usize::from(confirmed_high);
             // Enforcement covers every detected candidate, independently of
             // the report and opinion limits. Keep blockers actionable by
             // replacing an advisory entry if the report is already full.
             report.blocked |= settings.block_high && confirmed_high;
             if report.findings.len() >= declass_review::MAX_CANDIDATES {
-                report.incomplete = true;
+                report.coverage_gaps.insert("report_limit");
                 let replace = confirmed_high
                     .then(|| {
                         report
@@ -650,7 +670,7 @@ pub(crate) async fn finish(
                 .await;
                 for (p, snippet) in references {
                     if candidate.context.len() + snippet.len() + 30 > declass_review::MAX_CONTEXT {
-                        report.incomplete = true;
+                        report.coverage_gaps.insert("context_limit");
                         break;
                     }
                     candidate.context.push_str("\n\nReferenced context:\n");
@@ -793,9 +813,14 @@ pub(crate) async fn finish(
     if stopped() {
         return Err("security review interrupted or out of time".into());
     }
-    report.incomplete |= report.unsupported_changes > 0
-        || report.local_unavailable > 0
-        || report.frontier_unavailable > 0;
+    if report.local_unavailable > 0 {
+        report.coverage_gaps.insert("local_opinion");
+    }
+    if report.frontier_unavailable > 0 {
+        report.coverage_gaps.insert("frontier_opinion");
+    }
+    report.incomplete = !report.coverage_gaps.is_empty();
+    report.blocked |= report.incomplete && settings.block_incomplete;
     report.seconds = start.elapsed().as_secs_f64();
     declass_fs::host::persist(wait, || {
         declass_fs::private::write_private(
@@ -842,6 +867,12 @@ pub(crate) async fn finish(
         },
         report.excluded_directories
     );
+    if settings.block_incomplete && report.incomplete {
+        text.push_str(&format!(
+            "\nBlocked by review.block_incomplete. Unsupported changes: {}. Unavailable local, frontier and external reviews: {}, {}, {}. Check inventory and report limits. Preserve files and safeguards for operator review.",
+            report.unsupported_changes, report.local_unavailable, report.frontier_unavailable, report.external_unavailable
+        ));
+    }
     for finding in &report.findings {
         if text.len() + finding.report.len() > 32_000 {
             text.push_str("\nFurther findings are in the private security-review.json report.");
@@ -855,6 +886,10 @@ pub(crate) async fn finish(
     }
     Ok(Reviewed {
         blocked: report.blocked,
+        incomplete: report.incomplete,
+        confirmed_high: high_count,
+        coverage_gaps: report.coverage_gaps,
+        excluded_directories: report.excluded_directories,
         text,
     })
 }

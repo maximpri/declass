@@ -304,17 +304,37 @@ not offered (`git init` adds them).
 declass scan                          # existing code, rules and eligible local opinions
 declass scan --rules-only --json       # no model or language-server requests
 declass scan --fail-on-high            # exit 2 for rule-confirmed high findings
+declass scan --rules-only --summary --fail-on-high --fail-on-incomplete
 declass scan --background              # detached worker; prints the scan id
 declass scan --status scan-...         # state, commit, dirty flag and private report location
 declass config set review.enabled true
 declass config set review.block_high true  # optional finish enforcement; requires review.enabled
+declass config set review.block_incomplete true  # also turns on finish review
 ```
 
 Scanning does not require `review.enabled`; that setting adds review to `finish` after ordinary
 checks pass. The private snapshot is taken before the first execution turn, including when a
 session starts in read-only planning. It captures pre-existing dirty files. Resume reuses the
 snapshot. If it is missing after execution started, start a new run for enforced review. A rule-confirmed high finding can enter the normal repair
-loop when enforcement is enabled. Model opinions cannot create a blocker or hide a finding.
+loop when enforcement is enabled. Model verdicts cannot create or dismiss a rule finding.
+
+With `review.block_incomplete`, incomplete rule review also blocks finish, including when there
+are zero findings. Both `review.block_high` and `review.block_incomplete` apply to repository scans.
+The corresponding scan flags can strengthen those settings for one invocation. The foreground
+scan and a completed worker's `--status` return 2 on a block. A failed worker's status returns 1.
+Check the worker's `state` before
+using its result. A successful background launch only means the worker started.
+
+`--summary` emits a JSON decision on standard output without source, filenames or model prose.
+Keep stderr and the full `--json` report private. The summary includes `scan_id`, `confirmed_high`,
+`blocked`, `incomplete`, `coverage_gaps`, `excluded_directories` and the policy digest if present.
+Reasons include incomplete inventory, unsupported formats, rule analysis, context or report
+limits, unavailable configured scanners and unavailable requested opinions. Intentional build
+and dependency directory exclusions are counted separately. The built-in rules cover Python,
+Rust, JavaScript, JSX, TypeScript and TSX. Repository scans count other formats, including
+documentation, as incomplete. Finish review checks changed files against the baseline.
+`--rules-only` omits model opinions and language servers. Set `review.external = false` to
+disable operator-installed scanners as well.
 
 Reports live at `.declass/runs/<id>/security-review.json`. Repository scans also write
 `scan-status.json`, recording the starting commit (or null outside git), dirty state, timing and
@@ -708,6 +728,11 @@ approval on and no terminal refuses to start. Details: [SECURITY.md](../SECURITY
 
 ### Outbound network policy
 
+A [signed machine policy](MANAGED_POLICY.md) can impose ceilings on all six grant lists.
+Only destinations common to the applicable ceiling and owner list can be used.
+`mcp.enabled = false` disables both owner and plugin MCP servers, including local stdio
+servers, in sessions, diagnostic probes and live extension checks.
+
 **Upgrade step.** Every channel starts with an empty list, including on existing installations.
 Grant each destination in the owner config before setup, discovery or a run. The CLI needs
 `--confirm` to add grants. Each list replaces its previous value. A repository cannot grant
@@ -753,7 +778,7 @@ declass config set network.commands.allow '[]'
 
 Policy decisions are appended to the owner's `network-audit.jsonl` in the state directory
 (default `~/.local/state/declass`, or `$DECLASS_CONFIG_HOME/state` when overridden). Each
-entry records time, process, channel, stage, port, decision and the approved destination or
+entry records time, process, channel, stage, port, decision, policy digest and validity, and the approved destination or
 a digest of a denied destination. A request can have separate lookup and send decisions.
 Permission to attempt a connection does not establish that a transfer succeeded. See the
 run audit for further checks and proxy outcomes. Audit write failures block transmission.

@@ -865,6 +865,9 @@ pub(crate) fn servers(
     packages: &[Package],
     cfg: &declass_config::Config,
 ) -> Result<Vec<declass_mcp::ServerConfig>> {
+    if !cfg.bool("mcp.enabled")? {
+        return Ok(Vec::new());
+    }
     let mut out = Vec::new();
     for p in packages.iter().filter(|p| p.enabled) {
         for s in &p.manifest.mcp {
@@ -1185,6 +1188,14 @@ mod tests {
         let p = install(&source, &root.join("plugins")).unwrap();
         let defaults = declass_config::Config::load(&root.join("owner.toml"), None).unwrap();
         assert!(servers(std::slice::from_ref(&p), &defaults).is_ok());
+        let disabled = root.join("disabled.toml");
+        std::fs::write(&disabled, "[mcp]\nenabled=false\n").unwrap();
+        let disabled = declass_config::Config::load(&disabled, None).unwrap();
+        assert!(
+            servers(std::slice::from_ref(&p), &disabled)
+                .unwrap()
+                .is_empty()
+        );
         let id = format!("p_{}_review", &declass_fs::sha256_hex(b"quality-kit")[..10]);
         let policy_path = root.join("policy.toml");
         std::fs::write(

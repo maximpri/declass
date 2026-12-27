@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Foreground/background repository scans with private, commit-labelled records.
-use crate::{Embedding, Mode, RunLimits, checked_run_id, load_config, new_run_id};
+use crate::{Embedding, Mode, RunLimits, checked_run_id, new_run_id};
 use anyhow::{Result, ensure};
 use declass_boundary::{
     audit::{AuditEvent, AuditHandle},
@@ -33,6 +33,12 @@ pub(crate) struct Args {
     /// Exit 2 when rule-confirmed high-severity findings exist.
     #[arg(long)]
     fail_on_high: bool,
+    /// Exit 2 for incomplete inventory, unsupported changes or incomplete analysis.
+    #[arg(long)]
+    fail_on_incomplete: bool,
+    /// Print a JSON gate result without file names, source, findings or model prose.
+    #[arg(long, conflicts_with_all = ["json", "background", "status", "worker"])]
+    summary: bool,
     #[arg(long, hide = true, conflicts_with_all = ["background", "status"])]
     worker: Option<String>,
 }
@@ -49,7 +55,11 @@ pub(crate) async fn run(ws: &Path, args: Args, emb: &Embedding) -> Result<i32> {
         let bytes = declass_fs::read_file(&dir, Path::new("scan-status.json"), 1024 * 1024)?;
         let status: serde_json::Value = serde_json::from_slice(&bytes)?;
         println!("{}", serde_json::to_string_pretty(&status)?);
-        return Ok(0);
+        return Ok(match status["state"].as_str() {
+            Some("completed") if status["blocked"] == true => 2,
+            Some("queued" | "running" | "completed") => 0,
+            _ => 1,
+        });
     }
     let id = args
         .worker
@@ -74,6 +84,9 @@ pub(crate) async fn run(ws: &Path, args: Args, emb: &Embedding) -> Result<i32> {
         }
         if args.fail_on_high {
             command.arg("--fail-on-high");
+        }
+        if args.fail_on_incomplete {
+            command.arg("--fail-on-incomplete");
         }
         command
             .stdin(Stdio::null())
@@ -110,7 +123,9 @@ pub(crate) async fn run(ws: &Path, args: Args, emb: &Embedding) -> Result<i32> {
     match result {
         Ok((reviewed, metadata)) => {
             write(&status_path, &metadata)?;
-            if args.json {
+            if args.summary {
+                println!("{}", metadata["gate"]);
+            } else if args.json {
                 let report = declass_fs::read_file(
                     &dir,
                     Path::new("security-review.json"),
@@ -124,11 +139,7 @@ pub(crate) async fn run(ws: &Path, args: Args, emb: &Embedding) -> Result<i32> {
                     dir.join("security-review.json").display()
                 );
             }
-            Ok(if args.fail_on_high && reviewed.blocked {
-                2
-            } else {
-                0
-            })
+            Ok(if reviewed.blocked { 2 } else { 0 })
         }
         Err(e) => {
             // Raw endpoint/tool errors may contain private text. Keep the scan
@@ -157,7 +168,7 @@ async fn scan(
     emb: &Embedding,
 ) -> Result<(declass_agent::review::Reviewed, serde_json::Value)> {
     let start = Instant::now();
-    let cfg = load_config(ws, emb)?;
+    let cfg = crate::load_with_notes(ws, emb, !args.summary)?;
     let interrupted = Arc::new(AtomicBool::new(false));
     let signal = interrupted.clone();
     let watcher = tokio::spawn(async move {
@@ -175,6 +186,7 @@ async fn scan(
         mode: "security-scan".into(),
         boundary: true,
     });
+    crate::managed::record(&cfg, &audit)?;
     let local = if !args.rules_only && cfg.bool("local.enabled")? {
         let (provider, trust) = crate::local_provider(&cfg, None, Some(&limits))?;
         audit.record(trust);
@@ -219,7 +231,10 @@ async fn scan(
     let mut settings = crate::security_review::settings(&cfg, ws, lsp.clone())?;
     settings.enabled = true;
     settings.rules_only = args.rules_only;
-    settings.block_high = args.fail_on_high;
+    settings.block_high |= args.fail_on_high;
+    settings.block_incomplete |= args.fail_on_incomplete;
+    let block_high = settings.block_high;
+    let block_incomplete = settings.block_incomplete;
     let mode = if cfg.str("clearance.required")? == "top" {
         Mode::TopClearance
     } else {
@@ -263,8 +278,13 @@ async fn scan(
     });
     // Models cannot turn an incomplete/error review into a success.
     match &result {
-        Ok(_) => audit.record(AuditEvent::RunEnd {
-            terminal: "completed".into(),
+        Ok(reviewed) => audit.record(AuditEvent::RunEnd {
+            terminal: if reviewed.blocked {
+                "blocked"
+            } else {
+                "completed"
+            }
+            .into(),
         }),
         Err(_) => {
             audit.record(AuditEvent::SecurityReviewAborted {
@@ -276,7 +296,15 @@ async fn scan(
         }
     }
     let reviewed = result.map_err(anyhow::Error::msg)?;
+    let gate = json!({
+        "schema_version":1, "kind":"declass_scan_gate", "scan_id":id,"rules_only":args.rules_only,
+        "block_high":block_high, "block_incomplete":block_incomplete,
+        "confirmed_high":reviewed.confirmed_high, "incomplete":reviewed.incomplete,
+        "coverage_gaps":reviewed.coverage_gaps,"excluded_directories":reviewed.excluded_directories,
+        "blocked":reviewed.blocked, "policy_sha256":cfg.policy().map(|p| &p.meta().sha256)
+    });
     let metadata = json!({"id":id,"state":"completed","commit":head,"dirty":dirty,
+        "blocked":reviewed.blocked,"gate":gate,
         "report":dir.join("security-review.json"),"seconds":start.elapsed().as_secs_f64(),
         "local":local_usage,"frontier":frontier_usage,"rules_only":args.rules_only});
     Ok((reviewed, metadata))
