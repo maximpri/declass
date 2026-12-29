@@ -232,6 +232,9 @@ pub async fn run(ws: &Path, online: bool, emb: &Embedding) -> Vec<Check> {
 /// run's hidden paths). HTTP servers require a grant and `--online`.
 /// Servers requesting unrestricted stdio networking never start.
 async fn mcp_servers(c: &Config, ws: &Path, online: bool) -> Vec<Check> {
+    if !matches!(c.bool("mcp.enabled"), Ok(true)) {
+        return vec![check("mcp", Status::Skip, "disabled by mcp.enabled")];
+    }
     let configured = crate::mcp::configured(c);
     if configured.is_empty() {
         return vec![check(

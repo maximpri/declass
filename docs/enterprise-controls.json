@@ -1,0 +1,264 @@
+{
+  "schema": 1,
+  "scope": "Selected evidence gates. See COMPLIANCE_REVIEW.md for scope and authorities.",
+  "requires": {
+    "local": [],
+    "moderate": [
+      "local"
+    ],
+    "high-gap": [
+      "moderate"
+    ],
+    "private": [
+      "local"
+    ],
+    "hosted": [
+      "local"
+    ]
+  },
+  "controls": [
+    {
+      "id": "BOUNDARY",
+      "stage": "local",
+      "reviewer": "risk",
+      "finding": "F7",
+      "mapping": "SOC2 CC1–5,CC9 | NIST PM-9,CM-8,RA-3 | GDPR 5,30 | HIPAA 164.308",
+      "evidence": "Approved asset, data and recipient inventory, threat model and customer responsibility matrix. Restrict onboarding to explicitly approved data classes. Exclude live card data and classified information.",
+      "implementation": null
+    },
+    {
+      "id": "BUILD",
+      "stage": "local",
+      "reviewer": "release",
+      "finding": "F2",
+      "mapping": "SSDF PO.4,PS.2,PW.8,RV.1–3 | SOC2 CC8 | PCI 6",
+      "evidence": "Reconcile the signed binary, Rust and Python inventories, build logs and supported toolchains to deployed hashes. Test signer revocation, downgrade denial and emergency update.",
+      "implementation": "tools/release.sh"
+    },
+    {
+      "id": "DEVICE",
+      "stage": "local",
+      "reviewer": "endpoint",
+      "finding": "F2",
+      "mapping": "NIST CM-6,CM-7,SI-2 | CIS Benchmarks | SOC2 CC6",
+      "evidence": "Attach versioned benchmark scans, remediations and time-limited exceptions for each exact managed macOS and Linux image. Test allowlisting, sandbox, clock, volume encryption, dump controls and removed enrollment.",
+      "implementation": "crates/declass-cli/src/enterprise.rs"
+    },
+    {
+      "id": "IDENTITY",
+      "stage": "local",
+      "reviewer": "identity",
+      "finding": "F3",
+      "mapping": "NIST AC-2,AC-6,IA-2,IA-5 | PCI 7,8 | HIPAA 164.312(a),(d)",
+      "evidence": "Sample distinct operators, workload identity, approval, privilege changes, deprovisioning and emergency termination across both operating systems. Verify customer MFA and device binding.",
+      "implementation": "tools/enterprise/broker.py"
+    },
+    {
+      "id": "MODEL",
+      "stage": "local",
+      "reviewer": "platform",
+      "finding": "F4",
+      "mapping": "NIST SC-7,SC-8,SR-3 | GDPR 28,32 | SOC2 CC6,CC9",
+      "evidence": "Record the approved service account, model and runtime hashes. Observe traffic during denial, revocation and normal operation. Prove inference isolation, no forwarding, disabled content logging and dependency review.",
+      "implementation": "crates/declass-provider/src/http.rs"
+    },
+    {
+      "id": "RECORDS",
+      "stage": "local",
+      "reviewer": "records",
+      "finding": "F1",
+      "mapping": "GDPR 5,17,18,25 | NIST SC-28,MP-6 | SOC2 C1",
+      "evidence": "Obtain the retention schedule for every store. Demonstrate access restriction, marker absence from evidence, hold, expiry, failed deletion retries, crash reconciliation and no resurrection after restore.",
+      "implementation": "crates/declass-cli/src/enterprise/storage.rs"
+    },
+    {
+      "id": "KEYS",
+      "stage": "local",
+      "reviewer": "security",
+      "finding": "F1",
+      "mapping": "NIST SC-12,SC-13,SC-28 | HIPAA 164.312 | PCI 3,4",
+      "evidence": "Document key inventory and custody boundaries, separation, rotation, compromise recovery and witnessed destruction. Confirm required validated modules and approved modes per environment.",
+      "implementation": "tools/enterprise/broker.py"
+    },
+    {
+      "id": "AUDIT",
+      "stage": "local",
+      "reviewer": "operations",
+      "finding": "F5",
+      "mapping": "NIST AU-2,AU-3,AU-6,AU-9,AU-11,AU-12,SI-4 | PCI 10 | HIPAA 164.312(b)",
+      "evidence": "Verify signed collection in independently administered immutable storage. Reconcile accepted, denied and unfinished operations. Test missing rows, retention, clock drift, outages and alert response.",
+      "implementation": "tools/enterprise/collect.py"
+    },
+    {
+      "id": "CHANGE",
+      "stage": "local",
+      "reviewer": "appsec",
+      "finding": "F6",
+      "mapping": "SSDF PW.7,PW.8 | PCI 6 | SOC2 CC8",
+      "evidence": "Exercise protected CI with independent human approval, signed receipt, scanner and test artifacts bound to the exact revision. Include secrets, dependency, infrastructure and unsupported format coverage.",
+      "implementation": "tools/enterprise/receipt.py"
+    },
+    {
+      "id": "PRIVACY",
+      "stage": "local",
+      "reviewer": "privacy",
+      "finding": "F7",
+      "mapping": "GDPR 3,5,6,9,12–22,25,28,30,32–35,44–49",
+      "evidence": "Provide a signed applicability determination, lawful basis, role and transfer analysis, required DPIA and contracts. Exercise subject requests, holds and notification clocks with synthetic records.",
+      "implementation": null
+    },
+    {
+      "id": "HEALTH",
+      "stage": "local",
+      "reviewer": "privacy",
+      "finding": "F7",
+      "mapping": "HIPAA 164.308,164.310,164.312,164.314,164.316,164.400–414",
+      "evidence": "Determine covered functions and ePHI flows, addressable safeguard decisions, BAAs where applicable, workforce training, physical safeguards, emergency access and breach exercise.",
+      "implementation": null
+    },
+    {
+      "id": "PAYMENT",
+      "stage": "local",
+      "reviewer": "assessor",
+      "finding": "F7",
+      "mapping": "PCI DSS 4.0.1 3,4,6–8,10–12",
+      "evidence": "Obtain scoped determination covering source, builds, release privileges, service providers and segmentation. Exercise prohibited-data response. Attach validation and retest records where applicable.",
+      "implementation": null
+    },
+    {
+      "id": "RESPONSE",
+      "stage": "local",
+      "reviewer": "operations",
+      "finding": "F7",
+      "mapping": "NIST IR-4,IR-6,CP-9,CP-10 | SOC2 CC7,A1 | GDPR 32–34",
+      "evidence": "Rehearse credential theft, model compromise and missing logs through containment and notification. Restore keys, service and evidence to approved recovery objectives. Record timestamps, findings and retest.",
+      "implementation": null
+    },
+    {
+      "id": "SECURITY",
+      "stage": "local",
+      "reviewer": "assessor",
+      "finding": "F7",
+      "mapping": "NIST CA-2,CA-5,CA-7 | SSDF RV.1–3 | PCI 11",
+      "evidence": "Obtain independent product and deployment assessment, signed risk register, remediation owners and due dates. Retest critical controls and close release-blocking findings.",
+      "implementation": null
+    },
+    {
+      "id": "SERVICE",
+      "stage": "local",
+      "reviewer": "assessor",
+      "finding": "F7",
+      "mapping": "SOC2 CC1–9,C1,A1,PI1,Privacy",
+      "evidence": "Record service scope and relevant supplier examinations, customer controls, period samples and exceptions. Obtain a CPA report on applicable commitments or documented scope determination.",
+      "implementation": null
+    },
+    {
+      "id": "BANK",
+      "stage": "local",
+      "reviewer": "risk",
+      "finding": "F7",
+      "mapping": "Financial-sector third-party oversight | SOC2 CC9",
+      "evidence": "Complete jurisdiction-specific bank vendor due diligence, model risk review, subcontractor inventory, audit rights, service exit and concentration risk exercise.",
+      "implementation": null
+    },
+    {
+      "id": "LOCAL_DECISION",
+      "stage": "local",
+      "reviewer": "authorizer",
+      "finding": "F7",
+      "mapping": "NIST CA-6 | SOC2 CC3",
+      "evidence": "Record the customer decision for this exact configuration and dataset, its expiration and reassessment triggers. Exclude any use lacking separate contractual or federal approval.",
+      "implementation": null
+    },
+    {
+      "id": "CUI",
+      "stage": "moderate",
+      "reviewer": "contract",
+      "finding": "F7",
+      "mapping": "NIST SP 800-171 and 800-171A as contracted",
+      "evidence": "Confirm applicable contract clauses and revisions, authorized CUI categories, boundaries, dissemination, residency, flow-downs, reporting, assessment deliverables and unresolved items with contracting authority.",
+      "implementation": null
+    },
+    {
+      "id": "MODERATE",
+      "stage": "moderate",
+      "reviewer": "assessor",
+      "finding": "F7",
+      "mapping": "NIST SP 800-53,53A,53B | FedRAMP scope",
+      "evidence": "Obtain agency categorization, tailored Moderate planning comparison, SSP, inheritance proof, assessment plan, results, remediation tracking and continuous monitoring plan. Resolve cloud scope independently.",
+      "implementation": null
+    },
+    {
+      "id": "CRYPTO",
+      "stage": "moderate",
+      "reviewer": "assessor",
+      "finding": "F4",
+      "mapping": "NIST SC-13 | CMVP",
+      "evidence": "Map each required cryptographic function to certificate, exact module version, operating environment, key custody and approved mode. Test enforcement and reject unsupported combinations.",
+      "implementation": null
+    },
+    {
+      "id": "FEDERAL_DECISION",
+      "stage": "moderate",
+      "reviewer": "agency",
+      "finding": "F7",
+      "mapping": "NIST RMF | FedRAMP scope",
+      "evidence": "Obtain applicable authority decision for this boundary, terms and residual risk. Attach agency system authorization and applicable cloud determinations or documented scope disposition.",
+      "implementation": null
+    },
+    {
+      "id": "HIGH_DELTA",
+      "stage": "high-gap",
+      "reviewer": "assessor",
+      "finding": "F7",
+      "mapping": "NIST SP 800-53B High | FedRAMP High planning",
+      "evidence": "Produce a separate parameter, enhancement, inheritance and test delta against the actual High target. Cost isolation, resilience, staffing, supply chain and recovery gaps. This evidence cannot authorize High use.",
+      "implementation": null
+    },
+    {
+      "id": "PRIVATE_MODEL",
+      "stage": "private",
+      "reviewer": "assessor",
+      "finding": "F4",
+      "mapping": "NIST SC-7,SC-8,AC-4 | GDPR 28 | HIPAA 164.312(e)",
+      "evidence": "Independently assess customer private inference, service identity, mutual TLS, allowlisted routes, capacity, deletion, tenant separation, incident response and outage denial. No public fallback.",
+      "implementation": null
+    },
+    {
+      "id": "PRIVATE_DECISION",
+      "stage": "private",
+      "reviewer": "authorizer",
+      "finding": "F4",
+      "mapping": "NIST CA-6",
+      "evidence": "Record separate approval for the customer server, model and data classes after local qualification.",
+      "implementation": null
+    },
+    {
+      "id": "HOSTED_SCOPE",
+      "stage": "hosted",
+      "reviewer": "privacy",
+      "finding": "F1",
+      "mapping": "GDPR 25,28,35 | HIPAA applicability | FedRAMP scope",
+      "evidence": "Approve a new boundary for policy distribution, device administration and minimized evidence only. Demonstrate rejection of source, prompts, outputs, file paths, model traffic, raw identifiers and free text.",
+      "implementation": null
+    },
+    {
+      "id": "HOSTED_OPERATIONS",
+      "stage": "hosted",
+      "reviewer": "assessor",
+      "finding": "F7",
+      "mapping": "SOC2 CC1–9,C1,A1 | NIST CA-7 | CIS Benchmarks",
+      "evidence": "Independently assess tenant separation, service roles, supplier controls, hardening, operational evidence, disaster recovery, deletion and export. Obtain applicable service-specific examination.",
+      "implementation": null
+    },
+    {
+      "id": "CLOUD_DECISION",
+      "stage": "hosted",
+      "reviewer": "authorizer",
+      "finding": "F7",
+      "mapping": "FedRAMP scope | NIST CA-6",
+      "evidence": "Document cloud applicability, current program path, impact level, package, independent assessment, required agency decisions and continuous monitoring. Do not inherit local approvals.",
+      "implementation": null
+    }
+  ]
+}

@@ -11,7 +11,7 @@
 //!
 //! A program that embeds Declass may add a policy layer above both
 //! ([`Config::load_with`], [`policy`]): every setting it holds bounds every
-//! other layer. Declass's own command line loads none.
+//! other layer. The standalone CLI uses this for signed machine policy.
 
 pub mod policy;
 
@@ -831,6 +831,24 @@ pub const REGISTRY: &[Setting] = &[
         "Block finish for new rule-confirmed high-severity security findings. Local opinions cannot create or dismiss a blocker; requires review.enabled."
     ),
     s!(
+        "review.block_incomplete",
+        Bool,
+        "false",
+        Project,
+        OnlyTrue,
+        false,
+        "Require complete coverage within the security review's scope. Turns on finish review and blocks incomplete finish and repository scans, including unsupported changes and unavailable scanners."
+    ),
+    s!(
+        "review.external",
+        Bool,
+        "true",
+        Owner,
+        OnlyFalse,
+        true,
+        "Permit configured external security scanners to run on a private snapshot. Disable to use only built-in review services."
+    ),
+    s!(
         "review.max_candidates",
         Int { min: 1, max: 64 },
         "16",
@@ -1301,6 +1319,15 @@ pub const REGISTRY: &[Setting] = &[
         Any,
         false,
         "Author and committer of git_commit commits, as `Name <email>`. Empty: user.name and user.email from the repository's git config, else from ~/.gitconfig or ~/.config/git/config (only those two keys are read); without either, git_commit refuses."
+    ),
+    s!(
+        "mcp.enabled",
+        Bool,
+        "true",
+        Owner,
+        OnlyFalse,
+        true,
+        "Permit MCP servers from owner configuration and plugins, including offline stdio servers. Applies to sessions, diagnostics and live extension checks."
     ),
     // MCP servers: one `[mcp.servers.<name>]` table per server; `*` stands
     // for the name (letters, digits, `_`, `-`; at most 32 characters).
@@ -2247,6 +2274,27 @@ impl Config {
             changes: proposals,
             text,
         })
+    }
+
+    /// Refresh just the owner allowlists for interactive discovery. Preserve
+    /// the optimistic concurrency check for all other settings and credentials.
+    pub fn refresh_network_lists(&mut self) -> Result<(), ConfigError> {
+        if self.policy.is_some() {
+            return Ok(());
+        }
+        let mut fresh = Self::load(&self.owner_path, None)?;
+        for channel in declass_network::Channel::ALL {
+            let key = channel.key();
+            if let Some(entry) = fresh.values.remove(key) {
+                self.values.insert(key.into(), entry);
+            }
+            if let Some(raw) = fresh.owner_entries.remove(key) {
+                self.owner_entries.insert(key.into(), raw);
+            } else {
+                self.owner_entries.remove(key);
+            }
+        }
+        Ok(())
     }
 
     fn check_owner_snapshot(&self) -> Result<(), ConfigError> {

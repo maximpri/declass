@@ -644,6 +644,44 @@ pub(crate) fn collect(
 }
 
 impl Report {
+    /// Compact start page. The complete offline inventory is available on F7.
+    pub(crate) fn summary(&self) -> Vec<(String, String)> {
+        let mut rows = Vec::new();
+        for warning in &self.warnings {
+            rows.push(("Warning".into(), warning.clone()));
+        }
+        for dest in self.destinations.iter().filter(|d| d.enabled) {
+            let title = if dest.role == "frontier" {
+                "Frontier"
+            } else {
+                "Local"
+            };
+            let target = dest.origin.as_deref().unwrap_or(dest.trust);
+            rows.push((
+                title.into(),
+                if dest.admitted || dest.trust == NOT_SET_UP {
+                    target.to_owned()
+                } else {
+                    format!("{target} · blocked")
+                },
+            ));
+        }
+        let count = self.files.len();
+        rows.push((
+            "Policy".into(),
+            format!(
+                "{count} path{} listed · command network {} · web {}",
+                if count == 1 { "" } else { "s" },
+                self.command_network,
+                if self.web_enabled { "on" } else { "off" }
+            ),
+        ));
+        for e in &self.exceptions {
+            rows.push(("Exception".into(), format!("{} ({})", e.setting, e.origin)));
+        }
+        rows
+    }
+
     pub(crate) fn render(&self, include_files: bool) -> String {
         let mut lines = vec![
             format!("Privacy · {} · {} paths", self.mode, self.files.len()),

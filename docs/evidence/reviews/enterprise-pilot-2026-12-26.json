@@ -1,0 +1,84 @@
+{
+  "date": "2026-12-26",
+  "scope": "Local synthetic pilot verification only",
+  "base_commit": "10edbe385a564ac5a04c3397c24e79c1289e561a",
+  "input_sha256": {
+    "crates/declass-agent/src/embed.rs": "c831baa4e01be8a8b10b542c69bc2958dbbc085c10854023920c4c2b6131598a",
+    "crates/declass-agent/src/oversight.rs": "1ebb2a3282ac6aebe0edef8716a60ba6a86ae1caabc6a18e7c50349dd4ef904c",
+    "crates/declass-agent/src/review.rs": "1e6c56c56e0afb61478eae8344ffc8ab1c4803074b2cfaf474f01932f2e3daf1",
+    "crates/declass-agent/src/run.rs": "f38e5e4887a448a4ae6225552293818288a073e6ee0e8c4a242dae671c407f2d",
+    "crates/declass-boundary/src/audit.rs": "0a64e78460b38832e0c4250a1b87fc54f328edf9119a70108af8bdb74960e4fd",
+    "crates/declass-cli/Cargo.toml": "85c30f152fb5390d90a1584b0ed21f463907f9b1aecf711401cd57d078304d5e",
+    "crates/declass-cli/src/enterprise.rs": "1d9c87559abb4f1b297c5c9ec3361f09b69755d4990deeeb630ef8eec0e83b45",
+    "crates/declass-cli/src/enterprise/storage.rs": "ddabbe1d9086cac7445a2d5fced3d03ee47fafe449ddde2854dbf8060043dd04",
+    "crates/declass-cli/src/enterprise/tests.rs": "42b3bf0e6c9993bf6c3d357c36979cac7fe94bdcaa7011a1dfe0d2dd22b44005",
+    "crates/declass-cli/src/enterprise_main.rs": "4a5fd57287d6df4ffc530d54b9d08c87411c3a3c8c3c4d8d00b5278535e6be96",
+    "crates/declass-cli/src/lib.rs": "c776a8bfcb8f3e01101825b69187dab84d2ea2b405e2427a76cd6318dbdd1ba9",
+    "crates/declass-cli/src/managed.rs": "c187ace8739b6a3a0bb60ab34d7b5574bd6f880f6f7487ff28eb4274c9f6a4da",
+    "crates/declass-fs/src/registry.rs": "84087979060d7908213ba2b357d679526c78018a512a335189816cb528be0ad7",
+    "crates/declass-network/src/lib.rs": "3c29ec8af1eed57da394752453eca8452a2c05645e48979d5db9dbb68c2c84a1",
+    "crates/declass-provider/src/http.rs": "df9d501573abb1383a62d49182f544f526f5c6ffe13870c58dfd00394ec7b946",
+    "crates/declass-provider/src/lib.rs": "e880801c307f292f3165ba541a749240661af881bf4891b5c1ad471d1b56add7",
+    "docs/enterprise-controls.json": "26626203849a3b73904ab6bc5d34fe2ba06451aced6dfbf27a7c3b29f9eb4dde",
+    "tools/enterprise/archive.py": "62297667fdc96b76461d5a1339ffa50512228151a1d9d8fd8258a77db5ef980f",
+    "tools/enterprise/assurance.py": "a57c04c34aa4bfe36258acf98ac91175ad9c9a5ea250b4e96e780c42e551389a",
+    "tools/enterprise/broker.py": "6625eb9eb8988caed3fe2f45b3219251bfd8f82319a591b034a75b6526ad6947",
+    "tools/enterprise/check.sh": "3c5900a9d0f043515a7d5ad6252a91d9713e4a8d3253623ad0eed4ca191d3d49",
+    "tools/enterprise/collect.py": "89b9c69bc119609dcb2814c22ef210a1d20851495597c33070da82d7fc179d63",
+    "tools/enterprise/inventory.py": "0837291ffc9379cbf762a29d15f1eb0f78bef8b5456d7bd948400e84aef6c78f",
+    "tools/enterprise/monitor.py": "b14725e5a26c231a09bf8ecf818c12a26c5a6311827d7309c6673030149339c2",
+    "tools/enterprise/receipt.py": "e090fc74295cea74da34f09eca01d07ff2d1548966bad2d41f83a79822aaed3f",
+    "tools/enterprise/requirements.txt": "83da3de3bc0dc9c15cea7f0593f2bf2f288eb98348db287ba92b7a425900f3b2",
+    "tools/enterprise/smoke.py": "1a952ab587f8917bff968f2de4efbe2ec433474098702fe09a5072730808d03b",
+    "tools/enterprise/stage.py": "bee080181b873cfc0de20067f1ee4e7ed6c8f2b1f312e770d0053ff3a05fc9e2",
+    "tools/enterprise/test_assurance.py": "cadfb784f382afaaa1926ed3df9cefa2289771d57f51cfa6a22a4154551fca82",
+    "tools/enterprise/test_broker.py": "3356edf080e18a27121609968773e1b54acb0725e83bb940cc7a175ccedb4aa0",
+    "tools/release.sh": "9ff83961f7cc3a859a37452bf92d7dce1e707f98a5cfd27a1751447f8e11a3c1"
+  },
+  "os": "macOS 27.2.1 arm64",
+  "build": "unreleased locked debug",
+  "enterprise_binary_sha256": "fa18d94295736f0ea117d60825b3aba050277f9ff05ddbe2d6b1b7519a40d5f8",
+  "commands": {
+    "tools/gate.sh": {
+      "exit_code": 0,
+      "passed": 1788,
+      "failed": 0,
+      "ignored": 23
+    },
+    "tools/enterprise/check.sh": {
+      "exit_code": 0,
+      "python_unit_tests": 9,
+      "synthetic_cli_checks": 26,
+      "fixture": "Rust test binary with temporary signed policy, isolated broker, simulated identity issuer and scripted TLS model"
+    },
+    "cargo build --locked -p declass-cli --bin declass --bin declass-enterprise": {
+      "exit_code": 0,
+      "unenrolled_exit_codes": {
+        "policy check": 2,
+        "identity status": 2,
+        "scan": 2,
+        "run": 2
+      }
+    },
+    "python3 -B tools/enterprise/assurance.py local": {
+      "exit_code": 2,
+      "evidence_complete": false,
+      "missing": 17
+    }
+  },
+  "observations": [
+    "Hidden index flags, ignored source, excluded directories and dirty workspaces prevented a passing scan.",
+    "An operation without a terminal stopped before inference. The interactive fixture sent the synthetic marker to the on-device test listener.",
+    "The marker was absent from the signed event rows and remaining workspace state files. The sealed run was readable with its separate key.",
+    "A hold blocked expiry. After release and expiration, retention removed the sealed archive.",
+    "Evidence exited 2 before collection and 0 after checkpointing. The independent checker accepted a reviewer scan bound to the test commit.",
+    "The receipt checker rejected uncollected, expired, altered, different-revision and wrong-rules cases.",
+    "Revoked identity, stale posture, altered executable pin and changed owner settings were denied.",
+    "An earlier concurrent workspace run missed an interruption deadline. The isolated test and final full gate passed."
+  ],
+  "limits": [
+    "No root enrollment, signed product release, service deployment or real data.",
+    "No Linux execution, external identity system, real model, hardened device, independent assessment or agency decision.",
+    "Synthetic results do not authorize production or confirm operational effectiveness."
+  ]
+}

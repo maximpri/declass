@@ -1303,6 +1303,14 @@ pub(crate) async fn work(
                 return Ok(stop.into());
             }
             stats.tool_calls += 1;
+            // Only a fixed operation class crosses the mandatory audit boundary.
+            let class = match call.name.as_str() {
+                "run_command" => 1,
+                "write_file" | "edit_file" | "apply_patch" | "edit_protected" => 2,
+                "finish" => 3,
+                _ => 0,
+            };
+            frontier.audit().checkpoint("tool_intent", class)?;
             // The image a `read_file` call returns for the frontier itself.
             let mut attached = Vec::new();
             // How the result was shown, when the call decides it itself.
@@ -1417,7 +1425,7 @@ pub(crate) async fn work(
                     Err(e) => format!("error: {e}"),
                 }
             } else if let Err(e) = match cfg.mcp.as_deref().filter(|h| h.owns(&call.name)) {
-                Some(hub) => crate::oversight::decide(
+                Some(hub) => crate::oversight::decide_call(
                     &cfg.oversight,
                     crate::oversight::escalate_mcp(
                         &cfg.oversight,
@@ -1427,19 +1435,24 @@ pub(crate) async fn work(
                     ),
                     presenter,
                     Some(frontier.audit()),
+                    Some(&call.id),
                 ),
-                None => crate::oversight::review(
+                None => crate::oversight::review_call(
                     &cfg.oversight,
                     &call.name,
                     &crate::oversight::spelled(&cfg.workspace, &call.arguments),
                     presenter,
                     Some(frontier.audit()),
+                    Some(&call.id),
                 ),
             } {
+                frontier.audit().checkpoint("tool_refused", class)?;
                 format!("error: {e}")
             } else if let Some(stop) = limits.stop(interrupted) {
                 // An approval request may have used up the available time.
                 return Ok(stop.into());
+            } else if let Err(e) = frontier.audit().checkpoint("tool_authorized", class) {
+                return Err(e);
             } else if crate::plan_tools::may_mutate(&call.name)
                 && let Err(error) = crate::plan_tools::invalidate(
                     &cfg.run_dir,
@@ -1653,6 +1666,14 @@ pub(crate) async fn work(
                 };
                 // An interrupt stops a running command at once (its process
                 // tree is killed); the call is recorded, its result is not.
+                frontier.audit().checkpoint(
+                    if matches!(outcome, Outcome::Error(_) | Outcome::ChecksFailed(_)) {
+                        "tool_failed"
+                    } else {
+                        "tool_succeeded"
+                    },
+                    class,
+                )?;
                 if interrupted.load(Ordering::SeqCst) {
                     noted!(
                         host,

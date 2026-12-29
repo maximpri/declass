@@ -12,6 +12,7 @@ pub mod endpoint;
 pub mod error;
 pub mod execution;
 mod http;
+pub use http::restrict_model_ca;
 pub mod image;
 pub mod live;
 #[cfg(any(test, feature = "test-support"))]

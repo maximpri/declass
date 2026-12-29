@@ -794,6 +794,11 @@ session {id} left open ({requests} frontier request(s) so far); continue with: d
 #[test]
 fn the_workspace_on_a_terminal() {
     let e = env();
+    std::fs::write(
+        e.home.join("config.toml"),
+        b"\n[oversight]\napprove = \"all\"\n",
+    )
+    .unwrap();
     let f = Frontier::start();
     f.script(vec![
         Step::Call("read_file", json!({"path": "src/lib.rs"})),
@@ -860,8 +865,18 @@ fn the_workspace_on_a_terminal() {
     };
     let mut keys = child.stdin.take().unwrap();
     wait_for(" Message declass ");
-    wait_for("passthrough · frontier glm-5.3-flash");
+    wait_for("Privacy OFF · passthrough");
+    wait_for("frontier glm-5.3-flash");
+    wait_for("Approvals all");
     keys.write_all(b"Say hello.\r").unwrap();
+    // This exercises the real transcript follower, including the interval
+    // between a write proposal and the UI's next scheduled transcript poll.
+    wait_for("Awaiting approval");
+    wait_for("Full file write");
+    wait_for("+ pub fn b() -> u32 { 2 }");
+    wait_for("› 1  No, deny");
+    assert!(!e.ws.join("src/b.rs").exists());
+    keys.write_all(b"y\r").unwrap();
     wait_for("Hello from the workspace.");
     wait_for("│ Say hello.");
     wait_for("read  src/lib.rs");
@@ -891,12 +906,12 @@ fn the_workspace_on_a_terminal() {
     // The settings open over the conversation (the doctor runs offline on
     // the Models screen); Esc comes back.
     keys.write_all(b"/models\r").unwrap();
-    wait_for("declass settings");
+    wait_for("DECLASS  /  Settings");
     wait_for("doctor (offline)");
     eprintln!("{}", shown());
     keys.write_all(b"\x1b").unwrap();
     let t = Instant::now();
-    while shown().contains("declass settings") && t.elapsed() < Duration::from_secs(10) {
+    while shown().contains("DECLASS  /  Settings") && t.elapsed() < Duration::from_secs(10) {
         std::thread::sleep(Duration::from_millis(50));
     }
     wait_for(" Message declass ");

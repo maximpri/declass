@@ -7,6 +7,7 @@
 use super::cells::palette::{self, ACCENT, BAD, GOOD, HELD, MUTED, WARN};
 use super::{Mode, State, ansi};
 use crate::term::Span as TSpan;
+use crate::ui::fit;
 use declass_agent::TurnEnd;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Margin, Position, Rect};
@@ -14,7 +15,6 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
     Block, BorderType, Borders, Clear, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState,
-    Wrap,
 };
 use std::time::Instant;
 
@@ -27,9 +27,21 @@ const INPUT_ROWS: usize = 6;
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
 pub(super) fn draw(f: &mut Frame<'_>, s: &mut State, now: Instant) {
+    workspace(f, s, now);
+    if !s.colour {
+        for cell in &mut f.buffer_mut().content {
+            cell.set_fg(Color::Reset).set_bg(Color::Reset);
+        }
+    }
+}
+
+fn workspace(f: &mut Frame<'_>, s: &mut State, now: Instant) {
     s.palette_popup = None;
     let area = f.area();
+    s.frame_height = area.height;
+    s.settings_visible = crate::check_size(area.width, area.height).is_ok();
     if area.width < MIN.0 || area.height < MIN.1 {
+        s.review.invalidate();
         let note = Paragraph::new(format!(
             "declass needs at least {}x{}; this terminal is {}x{}",
             MIN.0, MIN.1, area.width, area.height
@@ -41,7 +53,7 @@ pub(super) fn draw(f: &mut Frame<'_>, s: &mut State, now: Instant) {
     let (input_rows, cursor) = input(s, inner_width);
     let chip_height = u16::from(!s.attachments.is_empty());
     let input_height = input_rows.len().clamp(1, INPUT_ROWS) as u16 + 2 + chip_height;
-    let header_height = if area.height >= 16 { 2 } else { 1 };
+    let header_height = 2;
     let [top, body, input_area, status] = Layout::vertical([
         Constraint::Length(header_height),
         Constraint::Min(3),
@@ -51,7 +63,11 @@ pub(super) fn draw(f: &mut Frame<'_>, s: &mut State, now: Instant) {
     .areas(area);
     header(f, s, top);
     let rail = s.panel.width(area.width);
-    if rail > 0 {
+    if s.panel.full_width {
+        s.view = Rect::default();
+        s.page = usize::from(body.height.saturating_sub(5)).max(1);
+        s.panel.draw(f, body.inner(Margin::new(2, 0)), &s.status);
+    } else if rail > 0 {
         let [talk, side] =
             Layout::horizontal([Constraint::Min(30), Constraint::Length(rail)]).areas(body);
         conversation(f, s, talk, now);
@@ -77,18 +93,14 @@ pub(super) fn draw(f: &mut Frame<'_>, s: &mut State, now: Instant) {
     if s.overlay
         && let Some(app) = s.app.as_mut()
     {
-        // Over everything but the header.
-        let over = Rect {
-            y: area.y + header_height,
-            height: area.height - header_height,
-            ..area
-        };
+        // Give settings the full height, including on an 80 × 24 terminal.
+        let over = area;
         f.render_widget(Clear, over);
         crate::ui::draw_in(f, app, over);
     }
     s.plan.draw(f, area);
     if s.answering {
-        approval(f, s, area);
+        super::approval::draw(f, s, area);
     }
 }
 
@@ -125,7 +137,7 @@ fn work_mode(st: &super::Status) -> WorkMode {
             name: "BUILD",
             colour: ACCENT,
             gist: "edits files and runs commands",
-            switch: "/plan to plan first · /goal to work to a goal",
+            switch: "Alt-Enter new line · @ attach",
         }
     }
 }
@@ -141,134 +153,176 @@ fn mode_badge(m: &WorkMode) -> Span<'static> {
 }
 
 fn header(f: &mut Frame<'_>, s: &State, area: Rect) {
-    let area = area.inner(Margin::new(2, 0));
+    let area = area.inner(Margin::new(1, 0));
+    let [brand, security] = Layout::vertical([Constraint::Length(1); 2]).areas(area);
     let place =
         s.ws.as_ref()
             .and_then(|w| w.file_name())
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "workspace".into());
-    let hint = if area.width >= 96 {
-        "Ctrl-V paste · Ctrl-F find · F1 help · F2 settings"
-    } else {
-        "F1 help · / commands"
+    let keys = match area.width {
+        0..=49 => "F7 Privacy",
+        50..=70 => "F1 Help  F2 Settings  F7 Privacy",
+        _ => "F1 Help   F2 Settings   F4 Commands   F7 Privacy",
     };
-    let name = format!("DECLASS  /  {}", crate::term::safe(&place));
-    let gap = (area.width as usize).saturating_sub(name.chars().count() + hint.chars().count());
+    let title = "◆ DECLASS  /  ";
+    let room = (area.width as usize).saturating_sub(keys.len() + Line::raw(title).width() + 1);
     f.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled(name, palette::accent()),
-            Span::raw(" ".repeat(gap)),
-            Span::styled(hint, palette::muted()),
-        ])),
-        Rect { height: 1, ..area },
+        Line::from(vec![
+            Span::styled(title, palette::accent()),
+            Span::styled(fit(&place, room), Style::new().add_modifier(Modifier::BOLD)),
+        ]),
+        brand,
     );
-    if area.height < 2 {
-        return;
-    }
+    let controls = Rect {
+        x: brand.right().saturating_sub(keys.len() as u16),
+        width: keys.len() as u16,
+        ..brand
+    };
+    f.render_widget(Line::styled(keys, palette::muted()), controls);
     let st = &s.status;
-    let mut spans = vec![mode_badge(&work_mode(st)), Span::raw(" ")];
-    let dot = || Span::styled(" · ", palette::muted());
+    let mut labels = vec![mode_badge(&work_mode(st)), Span::raw(" ")];
+    let mut left =
+        (area.width as usize).saturating_sub(labels.iter().map(Span::width).sum::<usize>());
+    let mut add = |text: &str, style: Style, first: bool| {
+        let gap = if first { "" } else { " · " };
+        let cost = Line::raw(gap).width() + Line::raw(text).width();
+        if cost <= left {
+            labels.push(Span::styled(gap, palette::muted()));
+            labels.push(Span::styled(text.to_owned(), style));
+            left -= cost;
+        }
+    };
+    let bold = Style::new().add_modifier(Modifier::BOLD);
+    let local = st.local.as_deref().map(|id| fit(id, 36));
+    let cloud = fit(&st.frontier, 36);
     match st.mode.as_str() {
-        "" => spans.push(Span::styled("starting", palette::muted())),
+        "" => add("Starting", palette::muted(), true),
         "passthrough" => {
-            spans.push(Span::styled(
-                "passthrough",
-                Style::new().fg(BAD).add_modifier(Modifier::BOLD),
-            ));
-            spans.push(dot());
-            spans.push(Span::styled(
-                format!("frontier {}", st.frontier),
-                palette::muted(),
-            ));
-            spans.push(dot());
-            spans.push(Span::styled(
-                "privacy boundary OFF: everything is sent as it is",
-                Style::new().fg(BAD),
-            ));
+            add("Privacy OFF · passthrough", bold.fg(BAD), true);
+            add("Unfiltered input", Style::new().fg(BAD), false);
+            add(&format!("frontier {cloud}"), palette::muted(), false);
         }
         "top clearance" => {
-            spans.push(Span::styled(
-                "TOP CLEARANCE",
-                Style::new().fg(HELD).add_modifier(Modifier::BOLD),
-            ));
-            spans.push(dot());
-            match &st.local {
-                Some(l) => spans.push(Span::styled(format!("local {l} only"), palette::muted())),
-                None => spans.push(Span::styled("no local model", Style::new().fg(WARN))),
+            let remote = st.local_location == Some("Remote server");
+            add(
+                if remote {
+                    "Local role · Remote server"
+                } else {
+                    "Local only · Cloud off"
+                },
+                bold.fg(if remote { WARN } else { GOOD }),
+                true,
+            );
+            if let Some(location) = st.local_location.filter(|_| !remote) {
+                add(location, palette::muted(), false);
             }
-            spans.push(dot());
-            spans.push(Span::styled(
-                "no frontier · web and command network off",
-                Style::new().fg(HELD),
-            ));
+            if let Some(id) = local {
+                add(&id, palette::muted(), false);
+            } else {
+                add("No local model", bold.fg(WARN), false);
+            }
         }
-        mode => {
-            spans.push(Span::styled(
-                mode.to_owned(),
-                Style::new().fg(GOOD).add_modifier(Modifier::BOLD),
-            ));
-            spans.push(dot());
-            spans.push(Span::styled(
-                format!("frontier {}", st.frontier),
-                palette::muted(),
-            ));
-            spans.push(dot());
-            match &st.local {
-                Some(l) => spans.push(Span::styled(format!("local {l}"), palette::muted())),
-                None => spans.push(Span::styled("no local model", Style::new().fg(WARN))),
+        _ => {
+            add("Hybrid · Privacy on", bold.fg(HELD), true);
+            if local.is_none() {
+                add("No local model", bold.fg(WARN), false);
             }
-            spans.push(dot());
-            spans.push(Span::styled(
-                "privacy boundary active",
-                Style::new().fg(HELD),
-            ));
+            add(&format!("Cloud {cloud}"), palette::muted(), false);
+            if let Some(id) = local {
+                add(
+                    &format!("{} {id}", st.local_location.unwrap_or("Local")),
+                    palette::muted(),
+                    false,
+                );
+            }
         }
     }
-    f.render_widget(
-        Paragraph::new(Line::from(spans)),
-        Rect {
-            y: area.y + 1,
-            height: 1,
-            ..area
-        },
-    );
+    if !st.approval.is_empty() {
+        add(
+            &format!("Approvals {}", st.approval),
+            palette::muted(),
+            false,
+        );
+    }
+    if st.mode == "top clearance" {
+        add("Web & command network off", palette::muted(), false);
+    }
+    f.render_widget(Line::from(labels), security);
 }
 
-/// The welcome on an empty session.
-pub(super) fn welcome(s: &State) -> Vec<Line<'static>> {
+/// A short, mode-specific guide in the blank conversation. These rows use
+/// the same coordinates as selection, copying and search.
+pub(super) fn welcome(s: &State, width: usize) -> Vec<Line<'static>> {
+    let title = if s.status.planning {
+        "What should we plan?"
+    } else {
+        "What are we working on?"
+    };
     let key = |k: &str, what: &str| {
         Line::from(vec![
-            Span::styled(format!("{k:<10}"), palette::accent()),
-            Span::raw(what.to_owned()),
+            Span::styled(format!("{k:<12}"), palette::accent()),
+            Span::raw(fit(what, width.saturating_sub(12))),
         ])
     };
     let mut lines = vec![
-        Line::styled("What are we working on?", palette::accent()),
+        Line::styled(title, Style::new().add_modifier(Modifier::BOLD)),
         Line::default(),
-        Line::from(
-            "Describe the outcome. declass reads, edits and checks the code; you can steer it while it works.",
-        ),
     ];
-    if s.status.mode != "passthrough" {
-        lines.push(Line::styled(
-            "The privacy boundary filters what the frontier sees. The Privacy panel shows sources, local questions and outbound records.",
-            Style::new().fg(HELD),
+    if s.status.mode == "passthrough" {
+        lines.extend(ansi::wrap(
+            &Line::styled(
+                "Privacy filtering is off. Check all content before sharing.",
+                Style::new().fg(BAD),
+            ),
+            width,
         ));
     }
+    for (label, text) in &s.summary {
+        let style = if matches!(label.as_str(), "Warning" | "Exception") {
+            Style::new().fg(WARN)
+        } else {
+            palette::muted()
+        };
+        let value = crate::term::safe(text).replace('\n', " ");
+        for (index, mut row) in ansi::wrap(&Line::raw(value), width.saturating_sub(12))
+            .into_iter()
+            .enumerate()
+        {
+            let name = if index == 0 { label.as_str() } else { "" };
+            row.spans
+                .insert(0, Span::styled(format!("{name:<12}"), style));
+            lines.push(row);
+        }
+    }
+    if !s.summary.is_empty() {
+        lines.push(Line::default());
+        if s.frame_height >= 22 {
+            lines.push(Line::from(vec![
+                Span::styled("Quick start ", palette::accent()),
+                Span::styled(
+                    "─".repeat(width.saturating_sub(12)),
+                    Style::new().fg(Color::Cyan),
+                ),
+            ]));
+        }
+    }
     lines.extend([
-        Line::default(),
-        key("@", "name a file of the workspace"),
-        key("/", "commands (/models checks the connections, /settings)"),
-        key("Ctrl-V", "paste text or an image from your clipboard"),
-        key("Ctrl-F", "find in conversation · F4 command palette"),
-        key("F1", "keys and commands"),
-        Line::default(),
+        key("@", "Add a file to your message"),
+        key("/plan", "Investigate before editing"),
+        key("/goal", "Work toward a specific outcome"),
+        key("Ctrl-V", "Paste text or an image"),
+        key("F7", "Inspect outbound access and privacy"),
     ]);
     lines
 }
 
 fn conversation(f: &mut Frame<'_>, s: &mut State, area: Rect, now: Instant) {
-    let view = area.inner(Margin::new(2, 1));
+    let mut view = area.inner(Margin::new(2, u16::from(area.height > 10)));
+    let landing = s.cells.list.is_empty() && s.mode != Mode::Working;
+    if landing {
+        view = centered(71, view.height, view);
+    }
     if view.width < 4 || view.height == 0 {
         return;
     }
@@ -276,16 +330,32 @@ fn conversation(f: &mut Frame<'_>, s: &mut State, area: Rect, now: Instant) {
     let width = view.width.saturating_sub(1) as usize;
     s.set_width(width);
     let transcript = s.transcript(width, now);
+    if landing && transcript.total < view.height as usize {
+        view = centered(view.width, transcript.total as u16, view);
+        if area.height as usize >= transcript.total + 4 && area.width >= view.width + 6 {
+            let outer = Rect {
+                x: view.x - 2,
+                y: view.y - 2,
+                width: view.width + 4,
+                height: view.height + 4,
+            };
+            let card = Block::bordered()
+                .border_type(BorderType::Rounded)
+                .title(Span::styled(" ◆ New session ", palette::accent()))
+                .border_style(Style::new().fg(Color::Cyan));
+            f.render_widget(card, outer);
+        }
+    }
     let height = view.height as usize;
     // While scrolled up, the view holds on what is being read.
-    if s.scroll > 0 && transcript.total > s.total {
+    if !landing && s.scroll > 0 && transcript.total > s.total {
         s.scroll += transcript.total - s.total;
     }
     s.total = transcript.total;
     s.page = height.max(1);
     let max = s.total.saturating_sub(height);
     s.scroll = s.scroll.min(max);
-    let top = max - s.scroll;
+    let top = if landing { s.scroll } else { max - s.scroll };
     let end = (top + height).min(transcript.total);
     let mut shown = transcript.rows(&s.cells, top..end);
     s.view = Rect {
@@ -326,7 +396,7 @@ fn conversation(f: &mut Frame<'_>, s: &mut State, area: Rect, now: Instant) {
             &mut state,
         );
     }
-    if s.scroll > 0 {
+    if !landing && s.scroll > 0 {
         let note = format!(" {} more below · Ctrl-End ", s.scroll);
         let w = note.chars().count() as u16;
         f.render_widget(
@@ -438,6 +508,23 @@ fn composer(
     rows: Vec<Line<'static>>,
     (row, col): (usize, usize),
 ) {
+    if s.answering {
+        let block = Block::bordered()
+            .border_type(BorderType::Rounded)
+            .border_style(Style::new().fg(WARN))
+            .title(" Paused for review ");
+        let inner = block.inner(area).inner(Margin::new(1, 0));
+        f.render_widget(block, area);
+        f.render_widget(
+            Line::raw(fit(
+                "Review the action above. Esc denies it and keeps your draft.",
+                inner.width as usize,
+            )),
+            inner,
+        );
+        s.composer = inner;
+        return;
+    }
     let work = work_mode(&s.status);
     let (title, hints, colour) = match s.mode {
         Mode::Working => (
@@ -456,13 +543,23 @@ fn composer(
             work.colour,
         ),
     };
+    let available = area.width.saturating_sub(2) as usize;
+    let hints = if Line::raw(&hints).width() <= available {
+        hints
+    } else if s.mode == Mode::Working {
+        " Enter steer · Ctrl-C stop ".into()
+    } else {
+        " Enter send · F4 commands ".into()
+    };
     let mut heading = vec![Span::styled(
         title,
         Style::new().fg(colour).add_modifier(Modifier::BOLD),
     )];
     if s.mode != Mode::Hidden {
         heading.insert(0, mode_badge(&work));
-        heading.push(Span::styled(format!("· {} ", work.gist), palette::muted()));
+        if work.gist.len() + title.len() + work.name.len() + 6 <= available {
+            heading.push(Span::styled(format!("· {} ", work.gist), palette::muted()));
+        }
     }
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
@@ -499,8 +596,8 @@ fn composer(
     s.composer = inner;
     if s.editor.buffer().is_empty() {
         let placeholder = match s.mode {
-            Mode::Working => "Add guidance for declass (it arrives after the current step)…",
-            _ => "Describe a task or ask a question · @ names a file · / for commands…",
+            Mode::Working => "Add guidance for the next step…",
+            _ => "Describe a task or ask a question…",
         };
         f.render_widget(
             Paragraph::new(Span::styled(placeholder, palette::muted())),
@@ -522,7 +619,7 @@ fn status_line(f: &mut Frame<'_>, s: &State, area: Rect, now: Instant) {
     let working = s.mode == Mode::Working;
     let spin = SPINNER[(now.duration_since(s.started).as_millis() / 100 % 10) as usize];
     let (badge, bg) = if s.answering {
-        (" ! APPROVE ".to_owned(), WARN)
+        (" AWAITING APPROVAL ".to_owned(), WARN)
     } else if working {
         (format!(" {spin} WORKING "), ACCENT)
     } else if s.mode == Mode::Hidden {
@@ -547,12 +644,19 @@ fn status_line(f: &mut Frame<'_>, s: &State, area: Rect, now: Instant) {
         facts.push(crate::term::safe(&plan));
     }
     if st.session.is_empty() {
-        facts.push("new session".to_owned());
+        if work.name == "BUILD" {
+            facts.clear();
+        }
+        facts.push("No messages sent".to_owned());
     } else {
-        facts.push(format!("turn {}", st.turns));
+        facts.push(format!(
+            "turn {}",
+            st.turns.saturating_add(u32::from(working))
+        ));
         facts.push(format!(
             "{} of {} requests",
-            st.requests, st.budget_requests
+            st.requests.max(s.panel.requests()),
+            st.budget_requests
         ));
         if st.tokens_in + st.tokens_out > 0 {
             facts.push(format!(
@@ -562,18 +666,34 @@ fn status_line(f: &mut Frame<'_>, s: &State, area: Rect, now: Instant) {
             ));
         }
     }
-    let right = match &s.toast {
-        Some((_, text)) => format!("{text} "),
-        None if s.details => "details on · F1 help ".to_owned(),
-        None => "F1 help ".to_owned(),
-    };
-    let left = if s.toast.is_some() {
-        " │ ".to_owned()
+    let remaining = usize::from(area.width).saturating_sub(Line::raw(&badge).width());
+    let left = if let Some((_, message)) = &s.toast {
+        fit(&format!("  {message}"), remaining)
     } else {
-        format!(" │ {}", facts.join(" · "))
+        let mut fields = String::new();
+        for fact in facts {
+            let next = format!(
+                "{fields}{}{fact}",
+                if fields.is_empty() { "  " } else { " · " }
+            );
+            if Line::raw(&next).width() <= remaining {
+                fields = next;
+            }
+        }
+        fields
     };
-    let used = badge.chars().count() + left.chars().count() + right.chars().count();
-    let gap = (area.width as usize).saturating_sub(used);
+    let space = remaining.saturating_sub(Line::raw(&left).width());
+    let right = if s.answering {
+        ""
+    } else if s.panel.full_width {
+        "Esc close panel "
+    } else if s.details {
+        "Details on · Ctrl-O "
+    } else {
+        "Tab panels "
+    };
+    let right = if space >= right.len() + 2 { right } else { "" };
+    let gap = space.saturating_sub(right.len());
     f.render_widget(
         Paragraph::new(Line::from(vec![
             Span::styled(
@@ -627,7 +747,10 @@ fn popups(f: &mut Frame<'_>, s: &mut State, input: Rect) {
     } else {
         return;
     };
-    let shown = 10usize.min(lines.len());
+    let shown = 10usize
+        .min(lines.len())
+        .min(usize::from(input.y.saturating_sub(2)))
+        .max(1);
     let start = selected.map_or(0, |sel| sel.saturating_sub(shown - 1));
     let mut lines: Vec<Line<'static>> = lines.into_iter().skip(start).take(shown).collect();
     if let Some(sel) = selected {
@@ -783,7 +906,7 @@ fn command_palette(f: &mut Frame<'_>, s: &mut State, input: Rect, items: &[(&str
     });
 }
 
-fn centered(width: u16, height: u16, area: Rect) -> Rect {
+pub(super) fn centered(width: u16, height: u16, area: Rect) -> Rect {
     let width = width.min(area.width);
     let height = height.min(area.height);
     Rect {
@@ -792,66 +915,6 @@ fn centered(width: u16, height: u16, area: Rect) -> Rect {
         width,
         height,
     }
-}
-
-/// The approval dialog: the question, then No (the default) and Yes.
-fn approval(f: &mut Frame<'_>, s: &State, area: Rect) {
-    let question = s
-        .question
-        .clone()
-        .unwrap_or_else(|| "declass asks for your approval".into());
-    let width = area.width.saturating_sub(4).min(84);
-    let body = Paragraph::new(question.clone()).wrap(Wrap { trim: false });
-    let rows = question
-        .lines()
-        .map(|l| ansi::wrap(&Line::from(l.to_owned()), width.saturating_sub(4) as usize).len())
-        .sum::<usize>() as u16;
-    let height = (rows + 6).clamp(8, area.height.saturating_sub(2));
-    let popup = centered(width, height, area);
-    f.render_widget(Clear, popup);
-    let block = Block::bordered()
-        .border_type(BorderType::Rounded)
-        .border_style(Style::new().fg(WARN))
-        .title(Span::styled(
-            " ! approval ",
-            Style::new().fg(WARN).add_modifier(Modifier::BOLD),
-        ));
-    let inner = block.inner(popup).inner(Margin::new(1, 0));
-    f.render_widget(block, popup);
-    let [text, choices, keys] = Layout::vertical([
-        Constraint::Min(1),
-        Constraint::Length(2),
-        Constraint::Length(1),
-    ])
-    .areas(inner);
-    f.render_widget(body, text);
-    let choice = |n: &str, label: &str, on: bool| {
-        if on {
-            Line::from(Span::styled(
-                format!("› {n}  {label}"),
-                Style::new()
-                    .fg(Color::Black)
-                    .bg(WARN)
-                    .add_modifier(Modifier::BOLD),
-            ))
-        } else {
-            Line::from(format!("  {n}  {label}"))
-        }
-    };
-    f.render_widget(
-        Paragraph::new(vec![
-            choice("1", "No, deny", !s.approve),
-            choice("2", "Yes, allow", s.approve),
-        ]),
-        choices,
-    );
-    f.render_widget(
-        Paragraph::new(Span::styled(
-            "↑↓ or y/n choose · Enter answers · Esc denies",
-            palette::muted(),
-        )),
-        keys,
-    );
 }
 
 /// F1: the keys and commands.
@@ -867,6 +930,15 @@ fn help(f: &mut Frame<'_>, s: &mut State, area: Rect) {
         ])
     };
     let lines = vec![
+        head("QUICK ACCESS"),
+        row("F7", "show or hide the Privacy inspector"),
+        row("F2 then /", "find a setting by name or description"),
+        row("Tab / Shift-Tab", "switch Changes, Privacy and Session"),
+        row(
+            "PgUp / PgDn during approval",
+            "review the proposed action · Esc denies",
+        ),
+        Line::default(),
         head("PLAN"),
         row("F5 / F6", "review saved plan / reopen clarification"),
         row(

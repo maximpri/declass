@@ -67,18 +67,38 @@ fn scope_text(s: &Setting) -> String {
     }
 }
 
-pub(crate) fn draw(f: &mut Frame, app: &App, area: Rect) {
+pub(crate) fn draw(f: &mut Frame, app: &mut App, area: Rect) {
     let tab = app.tab;
+    let settings = app.visible_settings();
+    let count = settings.len();
+    let wide = area.width >= 118 && matches!(tab, Tab::Models | Tab::Sensitivity);
+    let [left, sidebar] = if wide {
+        Layout::horizontal([Constraint::Percentage(57), Constraint::Fill(1)]).areas(area)
+    } else {
+        [area, Rect::default()]
+    };
+    let table_rows = count.min(usize::from(left.height)) as u16;
+    let bottom_height = (left.height / 2)
+        .clamp(5, 11)
+        .max(
+            left.height
+                .saturating_sub(table_rows.saturating_add(3).max(5)),
+        )
+        .min(18);
+    let [table_area, bottom] =
+        Layout::vertical([Constraint::Min(5), Constraint::Length(bottom_height)]).areas(left);
+    let show_rules = table_area.width >= 90;
     let key_width = keys(tab)
         .iter()
-        .map(|setting| setting.key.len())
+        .map(|s| s.key.len())
         .max()
-        .unwrap_or(36)
-        .max(36)
-        .min(area.width.saturating_sub(30) as usize) as u16;
-    let [table_area, bottom] =
-        Layout::vertical([Constraint::Min(6), Constraint::Length(11)]).areas(area);
-    let rows = keys(tab).into_iter().map(|s| {
+        .unwrap_or(20)
+        .min(usize::from(table_area.width.saturating_sub(30))) as u16;
+    let rules_width = if show_rules { 19 } else { 0 };
+    let room = table_area
+        .width
+        .saturating_sub(key_width + 8 + 5 + rules_width);
+    let rows = settings.into_iter().map(|s| {
         let value = app
             .cfg
             .value(s.key)
@@ -93,10 +113,10 @@ pub(crate) fn draw(f: &mut Frame, app: &App, area: Rect) {
             flags.push_str("confirm");
         }
         Row::new(vec![
-            Cell::from(s.key),
-            Cell::from(value),
+            Cell::from(crate::ui::fit(s.key, key_width as usize)),
+            Cell::from(crate::ui::fit(&value, room as usize)),
             Cell::from(origin_name(origin)).style(match origin_name(origin) {
-                "default" => Style::new().fg(Color::DarkGray),
+                "default" => Style::new(),
                 _ => Style::new().fg(Color::Cyan),
             }),
             Cell::from(flags).style(Style::new().fg(Color::Yellow)),
@@ -108,21 +128,63 @@ pub(crate) fn draw(f: &mut Frame, app: &App, area: Rect) {
             Constraint::Length(key_width),
             Constraint::Fill(1),
             Constraint::Length(8),
-            Constraint::Length(19),
+            Constraint::Length(rules_width),
         ],
     )
     .header(
         Row::new(["setting", "value", "from", "rules"])
             .style(Style::new().add_modifier(Modifier::BOLD)),
     )
-    .row_highlight_style(Style::new().add_modifier(Modifier::REVERSED))
-    .block(crate::ui::frame().title(format!(" {} settings ", tab.title())));
+    .row_highlight_style(
+        Style::new()
+            .fg(Color::LightCyan)
+            .add_modifier(Modifier::REVERSED | Modifier::BOLD),
+    )
+    .block(
+        crate::ui::frame()
+            .title(if app.filter.is_empty() {
+                format!(" {} settings ", tab.title())
+            } else {
+                format!(
+                    " / {} · Esc clear ",
+                    crate::ui::fit(&app.filter, table_area.width.saturating_sub(32) as usize)
+                )
+            })
+            .title(
+                Line::from(format!(
+                    " {} / {count} ",
+                    (app.rows[tab.index()] + 1).min(count)
+                ))
+                .right_aligned(),
+            ),
+    );
     let mut state = TableState::default().with_selected(Some(app.rows[tab.index()]));
     f.render_stateful_widget(table, table_area, &mut state);
-
-    let [detail, side] =
-        Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)]).areas(bottom);
+    if count == 0 {
+        let empty = table_area.inner(ratatui::layout::Margin::new(2, 1));
+        f.render_widget(
+            Line::styled(
+                "No matching settings · Esc clears the filter",
+                Style::new().fg(Color::Yellow),
+            ),
+            Rect {
+                y: empty.y + 1,
+                height: 1,
+                ..empty
+            },
+        );
+    }
+    let [detail, side] = if matches!(tab, Tab::Limits | Tab::Data) && bottom.width < 90 {
+        [bottom, Rect::default()]
+    } else if wide {
+        [bottom, sidebar]
+    } else {
+        Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)]).areas(bottom)
+    };
     draw_detail(f, app, detail);
+    if side.is_empty() {
+        return;
+    }
     match tab {
         Tab::Models => crate::models::draw(f, app, side),
         Tab::Sensitivity if app.sample_panel => draw_sample(f, app, side),
@@ -130,7 +192,7 @@ pub(crate) fn draw(f: &mut Frame, app: &App, area: Rect) {
         _ => f.render_widget(
             Paragraph::new(help_for(tab))
                 .wrap(Wrap { trim: false })
-                .block(crate::ui::frame().title(" about ")),
+                .block(crate::ui::frame().title(" Shortcuts ")),
             side,
         ),
     }
@@ -139,25 +201,22 @@ pub(crate) fn draw(f: &mut Frame, app: &App, area: Rect) {
 fn help_for(tab: Tab) -> &'static str {
     match tab {
         Tab::Limits => {
-            "Limits and bounds for each run: frontier requests, wall clock, finish attempts, command timeouts, \
-the checks run at finish, context masking, outbound network grants (network.*: owner only, \
-restart after changes), command proxy filters (sandbox.*), operator approval \
-(oversight.approve, owner only) and language servers (lsp.*; lsp.servers owner only). A project may only lower \
-limits, tighten the sandbox network and turn language servers off. Skills and plugins can be disabled \
-for this workspace with extensions.skills_enabled and extensions.plugins_enabled."
+            "Find a setting with /\n\nnetwork.     Outbound destinations\noversight.   Action approvals\nsandbox.     Command access\nlimits.      Time and request budgets\n\nOwner grants apply at the next network check. Managed changes require restart."
         }
         _ => {
-            "Retention of raw run data (handles, transcripts, vault) and of audit logs. x purges the raw data \
-of runs older than data.retention_days, X of every run (both list the runs and ask first; audit logs \
-are kept; the same as `declass purge`). A project may only shorten raw-data retention."
+            "x   Review runs past retention\nX   Review every run\n\nDeletion removes raw data and keeps audit logs. A project can only shorten retention."
         }
     }
 }
 
-fn draw_detail(f: &mut Frame, app: &App, area: Rect) {
+fn draw_detail(f: &mut Frame, app: &mut App, area: Rect) {
     let Some(s) = app.selected_setting() else {
         return;
     };
+    if app.detail_key != Some(s.key) {
+        app.detail_key = Some(s.key);
+        app.detail_scroll = 0;
+    }
     let origin = app.cfg.origin(s.key);
     let file = match origin_name(origin) {
         "owner" => format!(", file {}", app.paths.owner.display()),
@@ -187,10 +246,24 @@ fn draw_detail(f: &mut Frame, app: &App, area: Rect) {
             Style::new().fg(Color::Yellow),
         ));
     }
+    let width = area.width.saturating_sub(2) as usize;
+    let height = area.height.saturating_sub(2) as usize;
+    let rows: Vec<_> = lines
+        .into_iter()
+        .flat_map(|line| crate::workspace::ansi::wrap_widths(&line, width, width))
+        .collect();
+    app.detail_max = rows.len().saturating_sub(height);
+    app.detail_scroll = app.detail_scroll.min(app.detail_max);
+    let mut block = crate::ui::frame().title(" Setting ");
+    if app.detail_max > 0 {
+        block = block.title_bottom(format!(
+            " ←→ scroll {}/{} ",
+            app.detail_scroll + 1,
+            app.detail_max + 1
+        ));
+    }
     f.render_widget(
-        Paragraph::new(lines)
-            .wrap(Wrap { trim: false })
-            .block(crate::ui::frame().title(" setting ")),
+        Paragraph::new(rows[app.detail_scroll..].to_vec()).block(block),
         area,
     );
 }

@@ -7,7 +7,7 @@
 pub enum Lifetime {
     /// Kept until the owner deletes it.
     Preserved,
-    /// Deleted after the retention period (`retention_days` / `audit_retention_days`).
+    /// Subject to retention policy and an explicit removal workflow.
     Retained,
     /// Removed at the end of a run or on the next start.
     Transient,
@@ -79,10 +79,22 @@ pub const ENTRIES: &[Entry] = &[
         purpose: "per-run transcript, handles, vault, spill, write journal",
     },
     Entry {
+        path: ".declass/enterprise/active",
+        lifetime: Lifetime::Transient,
+        sensitive: true,
+        purpose: "active raw scratch on encrypted storage, interrupted runs require recovery",
+    },
+    Entry {
+        path: ".declass/enterprise/sealed",
+        lifetime: Lifetime::Retained,
+        sensitive: true,
+        purpose: "encrypted archives subject to broker retention and holds",
+    },
+    Entry {
         path: ".declass/audit",
         lifetime: Lifetime::Retained,
-        sensitive: false,
-        purpose: "hash-chained outbound audit logs (placeholder-substituted)",
+        sensitive: true,
+        purpose: "standard CLI hash-chained audit logs, may include raw requests",
     },
     Entry {
         path: ".declass/lock",

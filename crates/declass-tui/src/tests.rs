@@ -714,7 +714,7 @@ fn a_terminal_without_a_usable_size_is_refused_with_the_minimum() {
     let (_d, mut app) = fixture("", "");
     let out = screen(&mut app, 60, 12);
     assert!(
-        out.contains("terminal too small: need at least 80x24"),
+        out.contains("terminal too small: need at least 64x16"),
         "{out}"
     );
     assert!(!out.contains("edits go to"), "{out}");
@@ -1148,4 +1148,78 @@ fn run_view_follows_edits_as_they_happen_and_reads_finished_runs() {
         !String::from_utf8_lossy(&status).contains("A "),
         "the viewer staged nothing"
     );
+}
+
+#[test]
+fn filtering_settings_preserves_selection_and_never_acts_on_paste() {
+    let (_d, mut app) = fixture("", "");
+    key(&mut app, KeyCode::Char('/'));
+    app.paste("local.model");
+    let small = screen(&mut app, 64, 16);
+    assert!(
+        small.contains("local.model") && small.contains("Esc clear"),
+        "{small}"
+    );
+    key(&mut app, KeyCode::Enter);
+    assert_eq!(app.selected_setting().unwrap().key, "local.model");
+    key(&mut app, KeyCode::Enter);
+    assert!(matches!(
+        app.mode,
+        Mode::Edit {
+            key: "local.model",
+            ..
+        }
+    ));
+    key(&mut app, KeyCode::Esc);
+    key(&mut app, KeyCode::Esc);
+    assert_eq!(app.selected_setting().unwrap().key, "local.model");
+    key(&mut app, KeyCode::Char('/'));
+    app.paste("xXoq123");
+    assert!(app.selected_setting().is_none() && !app.quit);
+    assert!(screen(&mut app, 80, 24).contains("No matching settings"));
+    key(&mut app, KeyCode::Esc);
+    for tab in Tab::ALL {
+        app.enter_tab(tab);
+        assert!(!screen(&mut app, 64, 16).contains("terminal too small"));
+    }
+}
+
+#[test]
+fn long_model_lists_follow_the_selected_model_on_small_screens() {
+    let (_d, mut app) = fixture("", "");
+    app.models.panel = crate::models::Panel::Servers;
+    app.models.servers = Some(vec![crate::LocalServer {
+        base_url: "http://127.0.0.1:11434/v1".into(),
+        backend: "Ollama".into(),
+        models: (0..55).map(|index| format!("coder-{index}")).collect(),
+        needs_key: false,
+    }]);
+    for _ in 0..54 {
+        key(&mut app, KeyCode::Char(']'));
+    }
+    let out = screen(&mut app, 64, 16);
+    assert!(
+        out.contains("> coder-54") && out.contains("55 of 55"),
+        "{out}"
+    );
+}
+
+#[test]
+fn approval_search_finds_the_owner_rule_and_the_detail_scrolls() {
+    let (_d, mut app) = fixture("", "");
+    app.enter_tab(Tab::Limits);
+    key(&mut app, KeyCode::Char('/'));
+    app.paste("Approval");
+    key(&mut app, KeyCode::Enter);
+    assert_eq!(app.selected_setting().unwrap().key, "oversight.approve");
+    let out = screen(&mut app, 64, 16);
+    assert!(
+        out.contains("←→ scroll") && !out.contains("doctor (offline)"),
+        "{out}"
+    );
+    for _ in 0..30 {
+        key(&mut app, KeyCode::Right);
+    }
+    let out = screen(&mut app, 64, 16);
+    assert!(out.contains("audited"), "{out}");
 }

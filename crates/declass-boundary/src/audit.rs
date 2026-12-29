@@ -55,6 +55,13 @@ pub struct AuditRecord {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum AuditEvent {
+    /// Signed policy in force. No paths, destinations, or policy values.
+    MachinePolicy {
+        policy_sha256: String,
+        signer_sha256: Vec<String>,
+        valid_from: i64,
+        expires_at: i64,
+    },
     /// Finish-time security review: counts and fixed rule ids, never code,
     /// file paths, hashes of private content, or the local model's prose.
     SecurityReview {
@@ -503,6 +510,7 @@ pub enum AuditEvent {
 impl AuditEvent {
     pub fn kind(&self) -> &'static str {
         match self {
+            AuditEvent::MachinePolicy { .. } => "machine_policy",
             AuditEvent::SecurityReview { .. } => "security_review",
             AuditEvent::SecurityReviewAborted { .. } => "security_review_aborted",
             AuditEvent::Plan { .. } => "plan",
@@ -1040,7 +1048,15 @@ pub fn call_hook(
     }
 }
 
+/// A synchronous, mandatory audit destination. Receives only fixed categories
+/// and counters. Returning success means independent durable acceptance.
+pub trait RequiredAudit: Send + Sync {
+    fn accept(&self, kind: &'static str, value: u64) -> Result<(), String>;
+}
+
 pub struct AuditLog {
+    required: Option<Arc<dyn RequiredAudit>>,
+    failed: bool,
     path: PathBuf,
     seq: u64,
     prev: String,
@@ -1055,6 +1071,37 @@ pub struct AuditLog {
 }
 
 impl AuditLog {
+    /// No local audit file or subscriber is used in this mode. The destination
+    /// owns sequencing, durable storage, receipts and independent verification.
+    pub fn minimized(destination: Arc<dyn RequiredAudit>) -> Self {
+        Self {
+            required: Some(destination),
+            failed: false,
+            path: PathBuf::new(),
+            seq: 0,
+            prev: GENESIS.into(),
+            first: None,
+            anchor: None,
+            wait: None,
+            subscribers: vec![],
+        }
+    }
+
+    fn checkpoint(&mut self, kind: &'static str, value: u64) -> Result<(), FsError> {
+        if let Some(destination) = &self.required {
+            if self.failed || destination.accept(kind, value).is_err() {
+                self.failed = true;
+                return Err(FsError::io(
+                    "mandatory audit",
+                    &self.path,
+                    "receipt unavailable",
+                ));
+            }
+            self.seq += 1;
+        }
+        Ok(())
+    }
+
     /// Opens (or creates) the log, continuing an existing chain.
     pub fn open(path: &Path) -> Result<Self, FsError> {
         if let Some(parent) = path.parent() {
@@ -1070,6 +1117,8 @@ impl AuditLog {
             None => (0, GENESIS.to_owned()),
         };
         Ok(Self {
+            required: None,
+            failed: false,
             path: path.to_path_buf(),
             seq,
             prev,
@@ -1223,6 +1272,19 @@ impl AuditLog {
         request: serde_json::Value,
         interventions: Vec<String>,
     ) -> Result<AuditRecord, FsError> {
+        if self.required.is_some() {
+            self.checkpoint("model_request", interventions.len() as u64)?;
+            return Ok(AuditRecord {
+                seq: self.seq,
+                prev: self.prev.clone(),
+                unix_ms: now_ms(),
+                endpoint: String::new(),
+                model: String::new(),
+                request_sha256: String::new(),
+                request: serde_json::Value::Null,
+                interventions: vec![],
+            });
+        }
         let body = serde_json::to_vec(&request).unwrap_or_default();
         let record = AuditRecord {
             seq: self.seq + 1,
@@ -1267,6 +1329,21 @@ impl AuditLog {
         event: AuditEvent,
         record_failures: bool,
     ) -> Result<EventRecord, FsError> {
+        if self.required.is_some() {
+            let value = match &event {
+                AuditEvent::Approval { approved, .. } => u64::from(*approved),
+                AuditEvent::RunEnd { terminal } => u64::from(terminal == "completed"),
+                AuditEvent::SecurityReview { blocked, .. } => u64::from(*blocked),
+                _ => 0,
+            };
+            self.checkpoint(event.kind(), value)?;
+            return Ok(EventRecord {
+                seq: self.seq,
+                prev: self.prev.clone(),
+                unix_ms: now_ms(),
+                event,
+            });
+        }
         let record = EventRecord {
             seq: self.seq + 1,
             prev: self.prev.clone(),
@@ -1329,6 +1406,17 @@ fn config_change(
 pub struct AuditHandle(Arc<Mutex<AuditLog>>);
 
 impl AuditHandle {
+    pub fn is_mandatory(&self) -> bool {
+        self.log().required.is_some()
+    }
+
+    /// The standard log records tool-specific events through the usual path.
+    pub fn checkpoint(&self, kind: &'static str, value: u64) -> Result<(), String> {
+        self.log()
+            .checkpoint(kind, value)
+            .map_err(|_| "mandatory audit unavailable".into())
+    }
+
     pub fn new(log: AuditLog) -> Self {
         Self(Arc::new(Mutex::new(log)))
     }

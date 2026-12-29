@@ -107,7 +107,11 @@ pub(crate) fn wrap_widths(line: &Line<'static>, first: usize, rest: usize) -> Ve
     let chars: Vec<(char, Style)> = line
         .spans
         .iter()
-        .flat_map(|s| s.content.chars().map(move |c| (c, s.style)))
+        .flat_map(|s| {
+            s.content
+                .chars()
+                .map(move |c| (c, line.style.patch(s.style)))
+        })
         .collect();
     let w = |c: char| c.width().unwrap_or(0);
     let mut rows = Vec::new();

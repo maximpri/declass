@@ -81,6 +81,9 @@ pub fn server(cfg: &Config, name: &str) -> Result<(ServerConfig, bool)> {
 
 /// Every configured server with whether it is enabled, by name.
 pub fn configured(cfg: &Config) -> Vec<(String, Result<(ServerConfig, bool)>)> {
+    if !matches!(cfg.bool("mcp.enabled"), Ok(true)) {
+        return Vec::new();
+    }
     cfg.instances(SERVERS)
         .into_iter()
         .map(|name| {
@@ -118,6 +121,9 @@ pub async fn start(
     plugin_servers: Vec<ServerConfig>,
     admission: Option<std::sync::Arc<dyn declass_agent::mcp::Admission>>,
 ) -> Result<Option<std::sync::Arc<declass_agent::mcp::Hub>>> {
+    if !cfg.bool("mcp.enabled")? {
+        return Ok(None);
+    }
     let mut servers = for_run(cfg)?;
     for server in plugin_servers {
         if servers.iter().any(|s| s.name == server.name) {
@@ -182,6 +188,9 @@ pub(crate) async fn inspect(
     servers: &[ServerConfig],
     admission: Option<std::sync::Arc<dyn declass_agent::mcp::Admission>>,
 ) -> Result<Vec<declass_agent::mcp::ServerReport>, String> {
+    if !cfg.bool("mcp.enabled").map_err(|e| e.to_string())? {
+        return Ok(Vec::new());
+    }
     let sandbox = declass_sandbox::detect().map_err(|e| e.to_string())?;
     let dir = std::env::temp_dir().join(format!("declass-inspect-{}", uuid::Uuid::new_v4()));
     let engine = crate::policy(cfg)

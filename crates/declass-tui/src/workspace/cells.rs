@@ -42,13 +42,13 @@ const INDENT: usize = 2;
 
 pub(super) mod palette {
     use ratatui::style::{Color, Modifier, Style};
-    pub const ACCENT: Color = Color::Cyan;
-    pub const MUTED: Color = Color::DarkGray;
-    pub const GOOD: Color = Color::Green;
+    pub const ACCENT: Color = Color::LightCyan;
+    pub const MUTED: Color = Color::Reset;
+    pub const GOOD: Color = Color::LightGreen;
     pub const WARN: Color = Color::Yellow;
-    pub const BAD: Color = Color::Red;
+    pub const BAD: Color = Color::LightRed;
     /// What the boundary withheld from the frontier.
-    pub const HELD: Color = Color::Magenta;
+    pub const HELD: Color = Color::LightMagenta;
     pub fn accent() -> Style {
         Style::new().fg(ACCENT).add_modifier(Modifier::BOLD)
     }
@@ -77,6 +77,8 @@ pub(super) enum Kind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum State {
     Live,
+    Awaiting,
+    Denied,
     Ok,
     Failed,
     Stopped,
@@ -158,6 +160,9 @@ pub(super) struct Cells {
     /// Shared empty row between cells that do not form a continuous group.
     separator: Line<'static>,
     by_call: HashMap<String, usize>,
+    /// Only the exact, unambiguous call being reviewed may supply a preview.
+    awaiting: Option<usize>,
+    ambiguous: std::collections::HashSet<String>,
     by_child: HashMap<String, usize>,
     restore: Restore,
     colour: bool,
@@ -185,6 +190,8 @@ impl Cells {
             cache: Vec::new(),
             separator: Line::default(),
             by_call: HashMap::new(),
+            awaiting: None,
+            ambiguous: Default::default(),
             by_child: HashMap::new(),
             restore: Arc::new(|t: &str| t.to_owned()),
             colour,
@@ -221,14 +228,6 @@ impl Cells {
         let c = self.list.get_mut(i)?;
         c.touch();
         Some(c)
-    }
-
-    /// Whether anything but notes is in the conversation yet.
-    pub(super) fn is_empty(&self) -> bool {
-        !self
-            .list
-            .iter()
-            .any(|c| !matches!(c.kind, Kind::Note | Kind::Output))
     }
 
     /// A message the operator sent.
@@ -463,6 +462,46 @@ impl Cells {
         }
     }
 
+    pub(super) fn awaiting(&mut self, id: Option<&str>) {
+        self.awaiting = id
+            .filter(|id| !self.ambiguous.contains(*id))
+            .and_then(|id| self.by_call.get(id))
+            .copied()
+            .filter(|&i| self.list[i].state == State::Live);
+        if let Some(i) = self.awaiting
+            && let Some(cell) = self.get(i)
+        {
+            cell.state = State::Awaiting;
+        }
+    }
+
+    pub(super) fn preview(&self) -> Option<&Cell> {
+        self.list.get(self.awaiting?)
+    }
+
+    pub(super) fn decided(&mut self, approved: bool) {
+        let Some(cell) = self.awaiting.take().and_then(|i| self.get(i)) else {
+            self.lines(if approved {
+                "Approved"
+            } else {
+                "Denied · action not run"
+            });
+            return;
+        };
+        if approved {
+            cell.state = State::Live;
+            if let Body::Diff(rows) = &mut cell.body {
+                trim_diff(rows);
+            }
+        } else {
+            cell.state = State::Denied;
+            if cell.kind == Kind::Edit {
+                cell.body = Body::None;
+                cell.tags.clear();
+            }
+        }
+    }
+
     /// A transcript entry.
     pub(super) fn entry(&mut self, e: &Entry) {
         match e {
@@ -487,7 +526,9 @@ impl Cells {
                     }
                     let cell = self.call_cell(c);
                     let i = self.push(cell);
-                    self.by_call.insert(c.id.clone(), i);
+                    if self.by_call.insert(c.id.clone(), i).is_some() {
+                        self.ambiguous.insert(c.id.clone());
+                    }
                 }
             }
             Entry::Item {
@@ -496,6 +537,14 @@ impl Cells {
                 if let Some(&i) = self.by_call.get(call_id)
                     && let Some(c) = self.get(i)
                 {
+                    if c.state == State::Denied {
+                        // The structured decision already explains the outcome.
+                        // Never render the model-facing retry instructions here.
+                        return;
+                    }
+                    if let Body::Diff(rows) = &mut c.body {
+                        trim_diff(rows);
+                    }
                     let content = safe(content);
                     let failed = content.starts_with("error:")
                         || content.starts_with("checks failed")
@@ -549,6 +598,16 @@ impl Cells {
                 ..
             } if !interventions.is_empty() => {
                 let (new, repeated) = self.filtering.split("", interventions);
+                if new.is_empty() && !repeated.is_empty() {
+                    let mut cell = Cell::new(Kind::Held, "Privacy");
+                    cell.detail = format!(
+                        "{} repeated check{} · F7 details",
+                        repeated.len(),
+                        if repeated.len() == 1 { "" } else { "s" }
+                    );
+                    self.push(cell);
+                    return;
+                }
                 let mut cell = Cell::new(Kind::Held, "privacy filtering");
                 cell.detail = format!(
                     "request {turn} · {} new details, {} repeated",
@@ -557,7 +616,7 @@ impl Cells {
                 );
                 let mut lines = new;
                 if !repeated.is_empty() {
-                    lines.push(format!("{} filtering descriptions match earlier records; history is checked on every request. Privacy shows the details.", repeated.len()));
+                    lines.push(format!("{} also seen before · F7 details", repeated.len()));
                 }
                 cell.body = Body::Lines(lines);
                 self.push(cell);
@@ -837,11 +896,8 @@ impl Cells {
                 }
             }
         }
-        if rows.len() > KEEP_DIFF {
-            let more = rows.len() - KEEP_DIFF;
-            rows.truncate(KEEP_DIFF);
-            rows.push(('…', format!("{more} more lines")));
-        }
+        // Keep the full prepared preview until the approval decision. The
+        // ordinary transcript and completed cells retain their display cap.
         cell.tags.push(format!("+{added} −{removed}"));
         cell.body = Body::Diff(rows);
         cell
@@ -1004,7 +1060,7 @@ impl Cells {
                 }
             }
             Body::Diff(diff) => {
-                for (sign, text) in diff {
+                for (sign, text) in diff.iter().take(KEEP_DIFF + 1) {
                     let (mark, style) = match sign {
                         '+' => ("+ ", Style::new().fg(GOOD).bg(Color::Rgb(16, 44, 24))),
                         '-' => ("- ", Style::new().fg(BAD).bg(Color::Rgb(52, 16, 16))),
@@ -1076,6 +1132,14 @@ impl Cells {
     }
 }
 
+fn trim_diff(rows: &mut Vec<(char, String)>) {
+    if rows.len() > KEEP_DIFF {
+        let more = rows.len() - KEEP_DIFF;
+        rows.truncate(KEEP_DIFF);
+        rows.push(('…', format!("{more} more lines")));
+    }
+}
+
 /// Cells drawn without a blank line between them (a note under what it
 /// explains, captured output in one block).
 fn joins(before: &Cell, after: &Cell) -> bool {
@@ -1090,6 +1154,9 @@ fn title_line(c: &Cell) -> Option<Line<'static>> {
     let (mark, style) = match (c.kind, c.state) {
         (Kind::Note | Kind::Output, _) if c.title.is_empty() => return None,
         (_, State::Failed) => ("✗", Style::new().fg(BAD).add_modifier(Modifier::BOLD)),
+        (_, State::Awaiting | State::Denied) => {
+            ("!", Style::new().fg(WARN).add_modifier(Modifier::BOLD))
+        }
         (_, State::Stopped) => ("■", Style::new().fg(WARN).add_modifier(Modifier::BOLD)),
         (Kind::You, _) => ("›", palette::accent()),
         (Kind::Declass, _) => ("◆", palette::accent()),
@@ -1126,6 +1193,8 @@ fn title_line(c: &Cell) -> Option<Line<'static>> {
                 " · {}",
                 match c.state {
                     State::Live => "running",
+                    State::Awaiting => "Awaiting approval",
+                    State::Denied => "Denied · action not run",
                     State::Ok => "done",
                     State::Failed => "failed",
                     State::Stopped => "stopped",

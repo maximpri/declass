@@ -40,11 +40,11 @@ Ordinary commands cannot read sensitive paths, Git history, Declass state or con
 
 ## 3. The repository cannot promote its own permissions
 
-Repository content is untrusted. Project config can tighten policy but cannot choose owner endpoints, credentials or looser privacy settings. An explicitly configured policy must load successfully; failure does not silently remove it. Core's policy file is unsigned; a deployment must protect it or supply a verifying policy source.
+Repository content is untrusted. Project config can tighten policy but cannot choose owner endpoints, credentials or looser privacy settings. On enrolled machines, the standalone client requires [signed policy](MANAGED_POLICY.md) at configuration load. It verifies distinct authorized signers, validity dates, the enrolled name, minimum revision and profile. Network decisions also check the time window. Without the system directory, the CLI starts unmanaged.
 
 - Code and tests: [configuration](../crates/declass-config/src/lib.rs), [policy implementation](../crates/declass-config/src/policy.rs), [CLI secure defaults](../crates/declass-cli/tests/secure_defaults.rs).
 - Reproduce: `cargo test --locked -p declass-config` and `cargo test --locked -p declass-cli --test secure_defaults`.
-- Limit: this is not a shipped fleet-management, identity or policy-signing service. The trusted owner can change policy; a compromised owner account is outside the boundary.
+- The administrator protects the machine enrollment and executable. A compromised administrator, replaced binary or untrusted model service is outside the boundary. Embedders select their own source and can still choose an unsigned file.
 
 ## 4. The local model is not a trusted declassifier
 
@@ -126,7 +126,7 @@ LAN connection; it demonstrates neither production transport nor endpoint trust.
 | Decision | Available evidence | Work for your deployment |
 | --- | --- | --- |
 | Disclosure and tool isolation | Boundary mechanisms above; retained [failed and fixed runs](launch/DEMO.md) | Classification coverage, semantic inference, endpoint/OS checks and independent adversarial assessment |
-| Policy ownership | Owner/project separation and configuration audit | Protect and distribute policy; Core does not supply fleet identity or a policy-signing service |
+| Policy ownership | Signed machine limits, owner/project separation and configuration audit | Protect and distribute enrollment, manage identity and signing keys, monitor missing policy |
 | Investigation and retention | Request/event records, anchors and [operational checks](OPERATIONS.md) | Access controls, encryption, retention, backups, alert routing and custody outside the workspace |
 | Trusted installation and response | Source, lockfile, [release procedure](INSTALLATION.md) and [advisories](../SECURITY.md#advisories-and-fixed-leak-classes) | Verify signing identity and provenance, plan updates/rollback, establish a working private reporting route and incident response |
 | Useful coding results | [54-outcome mechanical comparison](evidence/benchmark-54-2026-10-04/README.md), real TUI dogfood and separately dated [historical judged results](VALUE_EVIDENCE.md) | Representative acceptance tasks, human review and actual latency; no fresh quality judges or controlled timing comparison in the current benchmark |

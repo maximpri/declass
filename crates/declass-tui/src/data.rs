@@ -5,15 +5,9 @@
 //! is never purged and none starts meanwhile. Audit logs are kept.
 
 use declass_agent::purge::{self, Scope};
-use ratatui::Frame;
-use ratatui::layout::{Constraint, Flex, Layout};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Line;
-use ratatui::widgets::{Clear, Paragraph, Wrap};
 use std::path::Path;
-
-/// Runs listed in the confirmation.
-const LISTED: usize = 8;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PurgePlan {
@@ -66,13 +60,7 @@ pub fn execute(ws: &Path, plan: &PurgePlan) -> String {
     }
 }
 
-pub(crate) fn draw_confirm(f: &mut Frame, plan: &PurgePlan) {
-    let [area] = Layout::horizontal([Constraint::Percentage(70)])
-        .flex(Flex::Center)
-        .areas(f.area());
-    let [area] = Layout::vertical([Constraint::Length(LISTED as u16 + 9)])
-        .flex(Flex::Center)
-        .areas(area);
+pub(crate) fn confirmation(plan: &PurgePlan) -> Vec<Line<'static>> {
     let mut lines = vec![
         Line::styled(
             format!(
@@ -85,29 +73,8 @@ pub(crate) fn draw_confirm(f: &mut Frame, plan: &PurgePlan) {
         Line::from("Handles, transcripts, vault and write journal go; audit logs stay."),
         Line::from(""),
     ];
-    for id in plan.runs.iter().take(LISTED) {
-        lines.push(Line::from(format!("  {id}")));
+    for id in &plan.runs {
+        lines.push(Line::from(format!("  {}", crate::term::safe(id))));
     }
-    if plan.runs.len() > LISTED {
-        lines.push(Line::from(format!(
-            "  … and {} more",
-            plan.runs.len() - LISTED
-        )));
-    }
-    lines.extend([
-        Line::from(""),
-        Line::styled(
-            "y delete    n cancel",
-            Style::new().add_modifier(Modifier::BOLD),
-        ),
-    ]);
-    f.render_widget(Clear, area);
-    f.render_widget(
-        Paragraph::new(lines).wrap(Wrap { trim: false }).block(
-            crate::ui::frame()
-                .title(" confirm purge ")
-                .border_style(Style::new().fg(Color::Red)),
-        ),
-        area,
-    );
+    lines
 }

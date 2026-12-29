@@ -3,6 +3,37 @@
 
 ## Unreleased
 
+- Apply unmanaged network grants and revocations on the next outbound check. Interactive
+  setup continues after a permission approval and keeps the current model choices.
+
+- Review proposed edits in the [approval dialog](docs/assets/approval.png), inspect
+  privacy decisions with F7, and filter settings with `/`. The [workspace](docs/assets/workspace.png)
+  shows the configured model destination and policy exceptions before the first message.
+- Add `--human` to the Enterprise pilot for a short operator summary. The default
+  output remains versioned JSON.
+
+- Start interactive setup with privacy choices. Detect installed and served local
+  models, show which ports need permission, and review individual loopback
+  grants separately from model settings. See [setup](docs/USAGE.md#local-model-setup).
+
+- Add a separate [enterprise pilot](docs/ENTERPRISE.md) with mandatory machine
+  enrollment, authenticated local inference, a customer-operated identity and
+  audit broker, encrypted run archives and signed scan receipts. The standard
+  installer and default command still select `declass`.
+- Add offline tools for [evidence collection and independent review](docs/ENTERPRISE_ASSURANCE.md).
+  Regulated production use remains unqualified.
+
+- Verify [signed machine policy](docs/MANAGED_POLICY.md) at configuration load. The
+  restricted local profile requires two signing keys. Inspect enrollment or a staged
+  bundle offline with `declass policy check --json`. Record policy digests in run
+  audits, disclosures and outbound decisions.
+- Block incomplete review with `review.block_incomplete` or `scan --fail-on-incomplete`.
+  Repository scans now honor configured blocking options as well as command flags.
+  Export a minimal CI decision with `scan --summary`. A completed worker's `--status`
+  returns 2 for a blocked scan. A failed worker's status returns 1.
+- Disable all MCP servers, including plugin contributions, with `mcp.enabled = false`
+  and disable external review scanners with `review.external = false`.
+
 - Outbound connections now require explicit owner grants for each channel. Existing
   installations must [grant model destinations](docs/USAGE.md#outbound-network-policy)
   before use, including loopback. Web tools and command networking start offline.

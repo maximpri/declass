@@ -623,7 +623,11 @@ reply, which is presented as `Source::Web` like any result.
 ### Process-wide destination policy
 
 `declass_cli::main_with` requires a policy before dispatch. Config loading installs a single
-immutable `declass-network` policy for all threads, including discovery and diagnostics.
+`declass-network` policy source for all threads, including discovery and diagnostics.
+Unmanaged sessions pin the owner path and audit directory and validate the current
+owner lists on each decision. Invalid snapshots deny access. Managed and receipt-bound
+policies stay fixed. Setup saves grants through the audited owner transaction and
+continues without restarting or transferring credentials between processes.
 The six owner lists start empty. The model HTTP factory preserves the role, the third-party
 client takes an explicit channel, and the command proxy checks the commands list. Web DNS
 requires a separate check before lookup. Unpinned HTTP clients use the shared DNS resolver,
@@ -1176,9 +1180,10 @@ struct Setting { key, kind: Bool | Int{min,max} | Float{min,max} | Str | List | 
 ```
 
 Loading merges defaults → owner file → project file, rejecting owner-only keys in project files
-and any project value that loosens privacy; reading an unregistered key is an error. A program that
-embeds Declass may add a policy layer on top (`Config::load_with`, §13); Declass's own command line
-loads none. `frontier.allow_passthrough` (on by default; a project may turn it off) decides whether
+and any project value that loosens privacy. Reading an unregistered key is an error.
+The standalone CLI loads [signed machine policy](docs/MANAGED_POLICY.md) above both files
+when enrolled (`Config::load_with`, §13). `frontier.allow_passthrough` (on by default on
+unmanaged machines) decides whether
 `--mode passthrough` may run in a repository, for new and resumed runs and sessions alike. A value in a
 form an earlier version wrote is read as its current meaning with a note (`migrate`:
 `sandbox.network = true` / `false` read as `"all"` / `"off"`). `declass config
@@ -1326,9 +1331,9 @@ A program may link Declass's crates and build its own binary on them; Declass En
 `declass_cli::main_with` with what it adds (point 4 below) and gets `declass`'s whole command line,
 with runs and sessions composed exactly as `declass` composes them (`prepare`, `execute` and `chat`
 in `crates/declass-cli/src`). Three generic extension points let such a program add to what Declass does
-without changing how a run behaves. The `declass` binary is `main_with(Embedding::default())`: the
-same calls with none of them (no policy source, `Hooks::default()`), so Declass's own behaviour does
-not depend on them. What they see is what Declass already records: names, counts, digests, chain
+without changing how a run behaves. The `declass` binary calls `main_with(Embedding::standalone())`
+with the signed machine policy source and default hooks. Embedders choose their own source.
+Hooks receive names, counts, digests, chain
 positions and paths, never content.
 
 **1. Policy layer** (`declass_config::policy`, re-exported by `declass_agent::embed`). A layer above the
@@ -1339,14 +1344,15 @@ pub trait PolicySource: Send + Sync {
     /// The policy as TOML in the settings' own layout, or None when no policy applies.
     fn load(&self) -> Result<Option<(String, PolicyMeta)>, PolicyError>;
 }
-PolicyMeta { origin, verified_by /* set by the source */, name, version, sha256 /* set on load */ }
+PolicyMeta { origin, verified_by, signer_sha256, name, version, sha256, valid_from, expires_at }
 Config::load_with(owner: &Path, project: Option<&Path>, policy: Option<&dyn PolicySource>)
     -> Result<Config, ConfigError>
 Config::policy() -> Option<&Policy>;  Config::policy_rule(key) -> Option<String>
 Config::policy_overrides() -> &[String];  Config::allows(key, &Value) -> Result<(), ConfigError>
 ```
 
-An optional `[policy]` table names the policy (`name`, `version`) and lists `required` keys; every
+The `[policy]` table supports `name`, `version`, paired `valid_from` and `expires_at` timestamps,
+and a list of `required` keys. Every
 other key is a registered setting (or an instance of a template setting) with a valid value.
 - A setting with a tighten direction (the registry's `Direction`) may only be as tight as the
   policy's value or tighter. Where a file is looser, the tighter of the two applies (the union of
@@ -1373,9 +1379,14 @@ other key is a registered setting (or an instance of a template setting) with a 
   the policy and the rule, and `declass doctor` adds a `policy` check (which policy, its digest, and
   the owner or project values it overrides, as a warning).
 
-`PolicyFile::new(path)` is the reference source: an unsigned TOML file (a missing file is an
-error). Nothing in Declass's own command line configures a policy source; signed,
-organisation-managed policy is a Declass Enterprise feature.
+`PolicyFile::new(path)` remains an unsigned TOML source for embedding programs.
+The standalone source (`declass-cli/src/managed.rs`) opens a fixed `/etc/declass`
+directory. Only an absent directory at first load allows unmanaged operation.
+The source pins the trust and policy digests on first load and rechecks them on reload.
+Signatures use the existing OpenSSH verifier with the dedicated `declass-policy-v1`
+namespace. The parser validates the authenticated bytes. The network policy stores
+the same digest and time window. A managed run or scan must write its policy event
+before proceeding. The offline candidate checker cannot select the policy of a run.
 
 **2. Audit subscribers** (`declass_boundary::audit`). An embedding program follows a run's audit log
 as it is written:

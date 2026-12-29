@@ -466,10 +466,10 @@ async fn get_json_with(
         rb = rb.header(k, v);
     }
     let mut resp = rb.send().await.map_err(|e| {
-        if e.is_connect() {
-            "connection refused".to_owned()
-        } else if e.is_timeout() {
+        if e.is_timeout() {
             "timed out".to_owned()
+        } else if e.is_connect() {
+            "connection refused".to_owned()
         } else {
             e.to_string()
         }
@@ -679,7 +679,13 @@ pub async fn list_frontier_models(
 ) -> Result<Value, String> {
     let endpoint =
         ApprovedEndpoint::new(base_url, &crate::Role::Frontier).map_err(|e| e.message)?;
-    let client = client(&endpoint, timeout).ok_or("cannot build an HTTP client")?;
+    // Cloud DNS and TLS handshakes need more time than loopback discovery.
+    let client = crate::http::client(
+        &endpoint,
+        timeout.min(Duration::from_secs(4)),
+        Some(timeout),
+    )
+    .map_err(|_| "cannot build an HTTP client")?;
     let mut headers = dialect.fixed_headers();
     if let Some(k) = key {
         headers.extend(dialect.auth_headers(k));
@@ -785,10 +791,30 @@ struct Target {
     runtime: Option<&'static str>,
 }
 
+/// Interactive setup runs before the operator chooses a server. Never send
+/// a credential merely because an approved port is a known preset. A
+/// protected API can be selected and authenticated on the key screen.
+pub async fn discover_anonymous(
+    ports: &[u16],
+    scan: Option<&crate::runtimes::Scan>,
+    timeout: Duration,
+) -> Discovery {
+    probe_servers(ports, scan, timeout, |_| None).await
+}
+
 async fn discover(
     ports: &[u16],
     scan: Option<&crate::runtimes::Scan>,
     timeout: Duration,
+) -> Discovery {
+    probe_servers(ports, scan, timeout, discovery_key_env).await
+}
+
+async fn probe_servers(
+    ports: &[u16],
+    scan: Option<&crate::runtimes::Scan>,
+    timeout: Duration,
+    key_env: fn(&str) -> Option<&'static str>,
 ) -> Discovery {
     let running = scan.map_or(&[][..], |s| s.running.as_slice());
     let mut targets: Vec<Target> = Vec::new();
@@ -813,7 +839,7 @@ async fn discover(
         }
     }
     let probes = targets.iter().map(|t| async move {
-        let api_key_env = discovery_key_env(&t.base_url);
+        let api_key_env = key_env(&t.base_url);
         let key = api_key_env
             .and_then(|name| std::env::var(name).ok())
             .filter(|s| !s.is_empty());
@@ -1212,7 +1238,7 @@ mod tests {
             ],
             ports_known: true,
         };
-        let found = discover(&[], Some(&scan), T).await;
+        let found = discover_anonymous(&[], Some(&scan), T).await;
         assert_eq!(found.servers.len(), 2, "{found:?}");
         assert_eq!(found.servers[0].backend, Some("Ollama"));
         assert_eq!(found.servers[0].models, ["qwen3:8b"]);

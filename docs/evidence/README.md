@@ -45,6 +45,11 @@ neither alone proves complete privacy.
 
 ## Security, build and distribution checks
 
+- [December 26 enterprise pilot verification](reviews/enterprise-pilot-2026-12-26.json)
+  records the subsequent enforced build, synthetic service tests, checked inputs and limits.
+
+- [December 26 compliance review](../COMPLIANCE_REVIEW.md) and [observations](reviews/compliance-2026-12-26.json)
+  cover enrollment, local audit retention and scan exclusions on a synthetic workspace.
 - [Release-hardening record](release-hardening-2026-10-03/README.md): model
   endpoints, sandbox cancellation, Linux checks and offline corresponding source.
 - [Publication review](publication-review-2026-10-02/README.md): earlier platform

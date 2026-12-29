@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Managed by the endpoint administrator. Supply public keys without comments.
+schema = 1
+name = "restricted-workstation"
+minimum_version = 1
+profile = "restricted-local"
+quorum = 2
+signers = [
+  "REPLACE_FIRST_PUBLIC_KEY",
+  "REPLACE_SECOND_PUBLIC_KEY",
+]

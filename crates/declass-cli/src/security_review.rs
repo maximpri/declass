@@ -14,7 +14,12 @@ pub(crate) fn settings(
     lsp: Option<Arc<declass_lsp::Lsp>>,
 ) -> Result<Settings> {
     let mut scanners = Vec::new();
-    for name in cfg.instances("review.scanners.*.command") {
+    let configured = if cfg.bool("review.external")? {
+        cfg.instances("review.scanners.*.command")
+    } else {
+        Default::default()
+    };
+    for name in configured {
         let key = |field: &str| format!("review.scanners.{name}.{field}");
         let scanner = Scanner {
             command: cfg.str(&key("command"))?.into(),
@@ -29,8 +34,10 @@ pub(crate) fn settings(
         scanners.len() <= 4,
         "at most four security scanners may be configured"
     );
+    let block_incomplete = cfg.bool("review.block_incomplete")?;
     Ok(Settings {
-        enabled: cfg.bool("review.enabled")?,
+        enabled: cfg.bool("review.enabled")? || block_incomplete,
+        block_incomplete,
         block_high: cfg.bool("review.block_high")?,
         max_candidates: cfg.int("review.max_candidates")? as usize,
         local_open: cfg.bool("review.local_open")?,

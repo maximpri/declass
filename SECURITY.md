@@ -25,8 +25,10 @@ The experimental auditor (`review.enabled`, off by default) checks new code patt
 `declass scan` applies the same bounded rules to existing code. Local opinions are advisory. An
 optional fresh-context frontier opinion is restricted to eligible open code, with all source
 checked for privacy before sending through the outbound gate. Protected code and privacy flows
-stay local. Neither reviewer can suppress findings or create blockers. Installed offline scanners
-run against read-only snapshots with no network; their raw JSON stays in private run artifacts,
+stay local. Review verdicts cannot suppress findings or create blockers. With
+`review.block_incomplete`, a missing requested opinion or another coverage gap blocks
+completion even if no findings were reported. Installed offline scanners
+run against read-only snapshots with no network. Their raw JSON stays in private run artifacts,
 and only checked locations and advisory severity enter the filtered report. This does not
 establish that code is secure after deployment. Coverage, caps and measurements are documented
 in [the auditor report](docs/evidence/reviews/security-auditor-2026-09-30.md).
@@ -1486,8 +1488,9 @@ before its result was recorded is decided again by the frontier.
 ## Embedding: policy layer and hooks
 
 A program that links Declass's crates (Declass Enterprise does) can add a policy layer above the
-configuration, audit subscribers and end hooks (ARCHITECTURE §13). Declass's own command line adds
-none of them. They are code running in the embedding program's own process, trusted like the
+configuration, audit subscribers and end hooks (ARCHITECTURE §13). The standalone CLI uses
+the [signed machine policy source](docs/MANAGED_POLICY.md). Hooks and sources run in the
+embedding program's own process, trusted like the
 binary itself: the extension points are not a boundary against that program, they make sure Declass
 hands it no content and that it cannot weaken or disturb a run by accident.
 
@@ -1498,11 +1501,22 @@ hands it no content and that it cannot weaken or disturb a run by accident.
 | A run ends without its end hook (no receipt) | `conclude_with` is the one end of every run and session invocation that created its run directory, in every terminal state (panic, a failure before the audit log opened, budget, interrupt, a session left open or closed), and calls each end hook once whether or not `summary.json` could be written. Tested per state |
 | A developer loosens a setting the policy bounds: owner file, project file, `declass config set` (with `--confirm`), presets, the TUI, `--frontier-url`/`--frontier-model`, `--mode passthrough`/`--no-privacy`, a resumed run's recorded endpoints, the bootstrap's local server, another owner file through `DECLASS_CONFIG_HOME` | The merge applies the tighter of the file's value and the policy's (a required or direction-less key is fixed); every change goes through `Config::allows` and is refused past the bound; values that do not come from files are checked before the run and again when it is set up. Tested for each path (`declass-config` policy tests, `declass-cli` overrides and doctor tests, the TUI test) |
 | A policy that cannot be read or verified is silently skipped | Fail closed: a configured source that errors makes the configuration fail to load (`… declass does not run without its policy`); only a source's explicit `None` means no policy |
-| An embedding program's binary composes runs differently from `declass` and misses a check (the outbound gate, an override check, the sandbox) | It does not compose them: `declass_cli::main_with` is `declass`'s whole command line, and `Embedding` can only add a policy source, hooks, a product name and doctor lines; the `declass` binary is the same call with none. Tested with a test binary that embeds it (`embedded.rs`): the policy bounds `config` there while `declass` ignores it, a run and a session reach the hooks once each, and doctor adds its lines |
-| The policy file is edited by the developer | Out of Core's scope: `PolicyFile` reads an unsigned file (protect it with file permissions); a source that verifies a signature is the embedding program's (Declass Enterprise's). The policy's SHA-256 is in its meta, `declass doctor` and every end report |
+| An embedding program composes runs differently and misses a check | `declass_cli::main_with` composes commands for both the standalone client and embedding programs. Custom binaries select their own policy source and hooks. See `embedded.rs`. |
+| An operator changes machine policy, supplies a stale revision or reuses one approval twice | The standalone source verifies root ownership and mode, distinct authorized Ed25519 keys, the signed validity window, enrolled name, revision floor, six channel ceilings and profile. Duplicate approvals and unsigned edits fail verification. `PolicyFile` remains an unsigned source for embedders. |
+| An open session tries to send after expiry | Every new network decision checks the window, records the policy digest and denies an inactive policy. In-flight requests and open tunnels can outlive the window. Stop sessions during revocation. |
+| A scan has zero reported findings despite incomplete coverage | `review.block_incomplete` blocks agent completion and repository scans on recorded coverage gaps. Configured rules cover a bounded set of languages, sizes and directories. Review exclusions independently. |
 
-**Known limits.** A policy can bound only settings that exist: no setting forbids adding MCP
-servers (each has its own `enabled`), so neither can a policy yet. Subscribers are called with the
+**Separate enterprise pilot.** [The pilot](docs/ENTERPRISE.md) always requires
+the signed restricted profile, pinned installation and customer broker for
+workspace operations. Its mandatory audit sink replaces the ordinary request log.
+The trust boundary includes the host, identity agent, broker, collector, managed
+storage and model service. Active scratch can contain raw data. See the
+[assessment gates](docs/ENTERPRISE_ASSURANCE.md) before evaluating real workloads.
+
+**Known limits of the standard CLI.** Protect the executable, system directory, host clock, signing keys and local
+inference service. An absent enrollment directory on startup allows unmanaged operation.
+The minimum revision is set by device management. Monitor the expected digests independently.
+`mcp.enabled = false` prevents launching owner and plugin servers. Subscribers are called with the
 run's audit log locked, so a slow one slows every append; one that appends to the same log
 deadlocks it. A subscriber attached after records were written is not told of them (`opened` says
 where the chain stood; the log itself has them). An end hook's failure is recorded after `run_end`,

@@ -7,6 +7,16 @@ use crate::endpoint::ApprovedEndpoint;
 use crate::{ErrorKind, ProviderError};
 use std::time::Duration;
 
+static MODEL_CA: std::sync::OnceLock<reqwest::Certificate> = std::sync::OnceLock::new();
+
+/// Enterprise processes trust a dedicated private inference CA exclusively.
+pub fn restrict_model_ca(pem: &[u8]) -> Result<(), String> {
+    let ca = reqwest::Certificate::from_pem(pem).map_err(|_| "invalid inference CA")?;
+    MODEL_CA
+        .set(ca)
+        .map_err(|_| "inference CA already installed".into())
+}
+
 pub(crate) fn client(
     endpoint: &ApprovedEndpoint,
     connect_timeout: Duration,
@@ -17,6 +27,12 @@ pub(crate) fn client(
         .dns_resolver(std::sync::Arc::new(declass_network::Resolver))
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none());
+    let builder = match MODEL_CA.get() {
+        Some(ca) => builder
+            .tls_built_in_root_certs(false)
+            .add_root_certificate(ca.clone()),
+        None => builder,
+    };
     let inner = match request_timeout {
         Some(timeout) => builder.timeout(timeout),
         None => builder,

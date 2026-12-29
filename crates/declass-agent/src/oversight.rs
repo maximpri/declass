@@ -141,6 +141,12 @@ pub struct Action {
 /// Asks the operator. Returns whether the action is approved.
 pub trait Approver: Send + Sync {
     fn approve(&self, action: &Action) -> bool;
+
+    /// Correlate the prompt with an existing, privacy-filtered tool preview.
+    /// Neither the tool arguments nor the preview belong in the audit event.
+    fn approve_call(&self, action: &Action, _call_id: Option<&str>) -> bool {
+        self.approve(action)
+    }
 }
 
 /// What happens after the run read prompt injection
@@ -433,6 +439,17 @@ pub fn review(
     presenter: &dyn Presenter,
     audit: Option<&AuditHandle>,
 ) -> Result<(), String> {
+    review_call(oversight, tool, args, presenter, audit, None)
+}
+
+pub(crate) fn review_call(
+    oversight: &Oversight,
+    tool: &str,
+    args: &Map<String, Value>,
+    presenter: &dyn Presenter,
+    audit: Option<&AuditHandle>,
+    call_id: Option<&str>,
+) -> Result<(), String> {
     let escalated = escalated(oversight, presenter);
     // After prompt injection, at least the risky actions are asked about.
     let mode = match oversight.mode {
@@ -443,7 +460,7 @@ pub fn review(
         .or_else(|| trigger_action(oversight, tool, args))
         .or_else(|| commit_action(oversight, tool, args))
         .or_else(|| escalated.then(|| injected_action(tool, args)).flatten());
-    decide(oversight, action, presenter, audit)
+    decide_call(oversight, action, presenter, audit, call_id)
 }
 
 /// Whether the run read prompt injection and `oversight.on_injection` asks
@@ -505,15 +522,25 @@ pub fn decide(
     presenter: &dyn Presenter,
     audit: Option<&AuditHandle>,
 ) -> Result<(), String> {
+    decide_call(oversight, action, presenter, audit, None)
+}
+
+pub(crate) fn decide_call(
+    oversight: &Oversight,
+    action: Option<Action>,
+    presenter: &dyn Presenter,
+    audit: Option<&AuditHandle>,
+    call_id: Option<&str>,
+) -> Result<(), String> {
     let Some(action) = action else {
         return Ok(());
     };
     let (approved, decided_by) = match &oversight.approver {
-        Some(a) => (a.approve(&action), "operator"),
+        Some(a) => (a.approve_call(&action, call_id), "operator"),
         None => (false, "no_terminal"),
     };
     if let Some(a) = audit {
-        a.record(AuditEvent::Approval {
+        let event = AuditEvent::Approval {
             tool: action.tool.clone(),
             risk: action.risk.as_str().to_owned(),
             // The operator was shown the path as written; the log, which
@@ -524,7 +551,13 @@ pub fn decide(
                 .map(|p| presenter.redact_known_path(p)),
             approved,
             decided_by: decided_by.to_owned(),
-        });
+        };
+        if a.is_mandatory() {
+            a.try_record(event)
+                .map_err(|_| "approval receipt unavailable".to_owned())?;
+        } else {
+            a.record(event);
+        }
     }
     if approved {
         return Ok(());

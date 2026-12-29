@@ -80,6 +80,9 @@ impl ImageCounts {
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Disclosure {
+    /// Signed policy revisions seen across invocations, including resumes.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub machine_policies: BTreeSet<String>,
     /// False when any part of the run had the boundary off (passthrough).
     pub boundary: bool,
     /// Requests sent to the frontier.
@@ -209,6 +212,9 @@ impl Disclosure {
                     }
                 }
                 Line::Event(e) => match &e.event {
+                    AuditEvent::MachinePolicy { policy_sha256, .. } => {
+                        d.machine_policies.insert(policy_sha256.clone());
+                    }
                     AuditEvent::RunStart { boundary, .. } => {
                         starts += 1;
                         all_bounded &= boundary;
@@ -355,6 +361,9 @@ everything the model read was sent to the frontier unfiltered. Nothing below was
         let row = |out: &mut String, label: &str, n: u64| {
             out.push_str(&format!("  {label:<44} {n}\n"));
         };
+        for digest in &self.machine_policies {
+            out.push_str(&format!("machine policy SHA-256: {digest}\n"));
+        }
         out.push_str(&format!(
             "requests sent: {} ({} changed by the outbound filter)\n\nwithheld from the frontier:\n",
             self.requests, self.requests_filtered

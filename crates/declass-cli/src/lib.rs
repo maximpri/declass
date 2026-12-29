@@ -2,8 +2,8 @@
 //! Declass command-line interface. This is the composition root: the only place
 //! providers are constructed, and it hands the agent a gated frontier.
 //!
-//! The `declass` binary is [`main_with`] with nothing embedded
-//! ([`Embedding::default`]). A program that embeds Declass (ARCHITECTURE.md §13,
+//! The `declass` binary is [`main_with`] with [`Embedding::standalone`].
+//! A program that embeds Declass (ARCHITECTURE.md §13,
 //! "Embedding Declass") calls it with its own [`Embedding`] — a policy layer,
 //! audit subscribers and end hooks, its product name and version, extra
 //! `declass doctor` checks — and gets every command of `declass`, composed the same
@@ -42,6 +42,7 @@ mod credentials;
 mod doctor;
 mod egress;
 mod embedding;
+pub mod enterprise;
 mod explore;
 mod exposure;
 mod extensions;
@@ -51,6 +52,7 @@ mod images;
 mod integrity;
 mod login;
 mod lsp;
+mod managed;
 mod mcp;
 mod operations;
 mod overrides;
@@ -156,6 +158,11 @@ impl Mode {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Verify signed machine policy offline.
+    Policy {
+        #[command(subcommand)]
+        action: managed::Action,
+    },
     /// Discover and inspect portable SKILL.md workflows.
     Skills {
         #[command(subcommand)]
@@ -474,6 +481,24 @@ fn workspace(cli: &Cli) -> Result<PathBuf> {
 /// program's policy layer when it has one (a policy that fails to load or
 /// verify is an error: nothing runs without it).
 fn load_config(ws: &Path, emb: &Embedding) -> Result<Config> {
+    load_with_notes(ws, emb, true)
+}
+
+fn network_policy(cfg: &Config) -> Result<declass_network::Policy> {
+    let mut policy = declass_network::Policy::new(declass_config::owner_state_dir());
+    if let Some(p) = cfg.policy() {
+        let meta = p.meta();
+        policy.bind(&meta.sha256, meta.valid_from.zip(meta.expires_at));
+    }
+    for channel in declass_network::Channel::ALL {
+        policy
+            .set(channel, cfg.list(channel.key())?)
+            .map_err(anyhow::Error::msg)?;
+    }
+    Ok(policy)
+}
+
+fn load_with_notes(ws: &Path, emb: &Embedding, notes: bool) -> Result<Config> {
     if let Err(e) = declass_boundary::audit::settings::recover(
         &declass_config::owner_config_path(),
         &config_audit_path(),
@@ -485,15 +510,24 @@ fn load_config(ws: &Path, emb: &Embedding) -> Result<Config> {
         Some(&ws.join(".declass/config.toml")),
         emb.policy_source(),
     )?;
-    let mut policy = declass_network::Policy::new(declass_config::owner_state_dir());
-    for channel in declass_network::Channel::ALL {
-        policy
-            .set(channel, cfg.list(channel.key())?)
-            .map_err(anyhow::Error::msg)?;
+    let policy = network_policy(&cfg)?;
+    if cfg.policy().is_some() {
+        declass_network::install(policy)
+    } else {
+        // Network lists are owner-only. Never consult a repository for live grants.
+        let owner = std::path::absolute(&cfg.owner_path)?;
+        let source = emb.policy.clone();
+        declass_network::install_owner(policy, owner.clone(), move || {
+            let fresh =
+                Config::load_with(&owner, None, source.as_deref()).map_err(|e| e.to_string())?;
+            network_policy(&fresh).map_err(|e| e.to_string())
+        })
     }
-    declass_network::install(policy).map_err(anyhow::Error::msg)?;
-    for note in &cfg.notes {
-        eprintln!("warning: {note}");
+    .map_err(anyhow::Error::msg)?;
+    if notes {
+        for note in &cfg.notes {
+            eprintln!("warning: {note}");
+        }
     }
     Ok(cfg)
 }
@@ -779,6 +813,9 @@ fn audit_log_path(ws: &Path, run_id: &str) -> PathBuf {
 /// Called once per invocation (for the frontier's gate, or to record the end
 /// of a run that failed before that).
 fn open_audit(ws: &Path, run_id: &str, hooks: &declass_agent::Hooks) -> Result<AuditLog> {
+    if let Some(log) = hooks.mandatory_log() {
+        return Ok(log);
+    }
     let mut log = AuditLog::open_anchored(&audit_log_path(ws, run_id), &run_anchor(ws, run_id))?;
     hooks.attach(&mut log);
     Ok(log)
@@ -969,7 +1006,7 @@ async fn execute(
             .map_err(|e| eprintln!("warning: audit log not opened: {e:#}"))
             .ok(),
     };
-    // `declass` itself embeds nothing, so it adds no hooks (see ARCHITECTURE.md,
+    // The standalone binary adds no hooks (see ARCHITECTURE.md,
     // "Embedding Declass").
     let summary = declass_agent::conclude_with(
         &run_dir,
@@ -1012,7 +1049,7 @@ async fn start(
         .setup(
             limits.deadline,
             prepare(
-                ws, manifest, cfg, oversight, run_dir, limits, audit, hooks, false,
+                ws, manifest, cfg, oversight, run_dir, limits, audit, hooks, false, false,
             ),
         )
         .await
@@ -1119,6 +1156,7 @@ async fn prepare(
     audit: &mut Option<AuditHandle>,
     hooks: &declass_agent::Hooks,
     planning: bool,
+    workspace_header: bool,
 ) -> Result<Prepared> {
     // Checked again here, where every run and session is set up.
     overrides::check(cfg, manifest)?;
@@ -1138,7 +1176,13 @@ async fn prepare(
     }
     let top_clearance = manifest.mode == Mode::TopClearance;
     if top_clearance {
-        eprintln!("{TOP_CLEARANCE_BANNER}");
+        if workspace_header {
+            eprintln!(
+                "Local endpoint only · Web, command and MCP networking disabled. Changing clearance requires a new session."
+            );
+        } else {
+            eprintln!("{TOP_CLEARANCE_BANNER}");
+        }
     }
     let mut trust = None;
     let engine = match manifest.mode {
@@ -1210,6 +1254,7 @@ async fn prepare(
         mode: manifest.mode.as_str().to_owned(),
         boundary: manifest.mode != Mode::Passthrough,
     });
+    managed::record(cfg, frontier.audit())?;
     if let Some(event) = trust {
         frontier.audit().record(event);
     }
@@ -1499,8 +1544,19 @@ pub(crate) fn workspace_settings(ws: &Path, emb: &Embedding) -> declass_tui::wor
             .collect()
     });
     let on = handle.clone();
+    let paths = declass_tui::Paths {
+        policy: emb.policy.clone(),
+        ..declass_tui::Paths::for_workspace(ws.to_path_buf())
+    };
+    let config = paths.clone();
     let detect = std::sync::Arc::new(move || {
-        on.block_on(setup::discover_servers())
+        let Ok(cfg) = config.load_config() else {
+            return Vec::new();
+        };
+        let allowed =
+            setup_screen::inventory::ports(&cfg.list("network.local.allow").unwrap_or_default());
+        on.block_on(setup_screen::inventory::discover(&allowed))
+            .0
             .servers
             .into_iter()
             .map(|s| declass_tui::LocalServer {
@@ -1514,10 +1570,7 @@ pub(crate) fn workspace_settings(ws: &Path, emb: &Embedding) -> declass_tui::wor
     let (on, at, with) = (handle, ws.to_path_buf(), emb.clone());
     let cache_probe = std::sync::Arc::new(move || on.block_on(settings_cache_probe(&at, &with)));
     declass_tui::workspace::Settings {
-        paths: declass_tui::Paths {
-            policy: emb.policy.clone(),
-            ..declass_tui::Paths::for_workspace(ws.to_path_buf())
-        },
+        paths,
         services: declass_tui::Services {
             doctor,
             detect,
@@ -1528,7 +1581,7 @@ pub(crate) fn workspace_settings(ws: &Path, emb: &Embedding) -> declass_tui::wor
 
 /// Runs `declass`'s command line (from the process's arguments) with what
 /// `embedding` adds, and returns the exit code the process should end with:
-/// the `declass` binary is `main_with(Embedding::default())`.
+/// the `declass` binary is `main_with(Embedding::standalone())`.
 ///
 /// It builds its own asynchronous runtime, so it must not be called from
 /// inside one. Every command behaves as in `declass` itself: the same exit codes
@@ -1633,6 +1686,7 @@ async fn dispatch(args: Vec<OsString>, emb: &Embedding) -> Result<i32> {
 command are for a session (`declass` alone); give a command its own options after its name"
     );
     match command {
+        Cmd::Policy { action } => managed::run(action),
         Cmd::Skills { action } => {
             extensions::show(
                 &ws,
@@ -1673,7 +1727,7 @@ command are for a session (`declass` alone); give a command its own options afte
                 && local_url.is_none()
                 && !yes;
             if bare && std::io::stdin().is_terminal() && std::io::stderr().is_terminal() {
-                return Ok(match setup_screen::run(cfg, false).await? {
+                return Ok(match setup_screen::run(cfg, false, false).await? {
                     declass_tui::setup::Outcome::Saved { .. } => {
                         eprintln!("setup saved; `declass doctor --online` checks the models");
                         0

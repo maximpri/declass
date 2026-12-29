@@ -939,7 +939,7 @@ async fn hold(start: Start, first: Prompt, mut prompts: UnboundedReceiver<Prompt
         eprintln!("{}", safe(&line));
     }
     // Printed as a terminal session prints it: on the log, never the protocol.
-    chat::farewell(&manifest.run_id, &terminal, &stats);
+    chat::farewell(&manifest.run_id, &terminal, &stats, manifest.mode);
     match terminal {
         Terminal::Completed { .. } => Phase::Ended(format!("session {id} was closed")),
         // Left open, stopped by a limit, or failed after a turn: it resumes.

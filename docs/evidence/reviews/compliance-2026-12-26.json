@@ -1,0 +1,97 @@
+{
+  "review_date": "2026-12-26",
+  "source_commit": "10edbe385a564ac5a04c3397c24e79c1289e561a",
+  "binary": "declass 0.5.0",
+  "build": "local debug",
+  "binary_sha256": "628d352c4a997b61b8549e61791cc4e05be6021ee69e600057eb12c2d38f4b7c",
+  "system": "macOS 27.2.1 arm64",
+  "candidate": {
+    "scope": "candidate",
+    "exit_code": 0,
+    "verified": true,
+    "restricted_local": true,
+    "distinct_test_keys": 2
+  },
+  "enrollment": {
+    "scope": "machine",
+    "exit_code": 2,
+    "verified": false,
+    "error": "no machine policy installed"
+  },
+  "synthetic_run": {
+    "mode": "top-clearance",
+    "model": "loopback fixture",
+    "state": "completed",
+    "marker_seen_in_request": true,
+    "run_files_with_marker": [
+      "run.json",
+      "transcript.jsonl"
+    ],
+    "audit_before_purge": {
+      "status": "intact",
+      "records": 5,
+      "unanchored_records": 0
+    },
+    "marker_in_audit_before_purge": true,
+    "marker_in_metadata_export": false,
+    "purge_exit_code": 0,
+    "run_directory_removed": true,
+    "audit_after_purge": {
+      "status": "intact",
+      "records": 5,
+      "unanchored_records": 0
+    },
+    "audit_bytes_identical": true,
+    "marker_in_audit_after_purge": true,
+    "metadata_exports_identical": true,
+    "retention_report": {
+      "raw_retention_days": 14,
+      "audit_review_days": 90,
+      "audit_action": "review_and_archive_manually",
+      "deleted": false
+    }
+  },
+  "strict_scans": [
+    {
+      "case": "lib.rs",
+      "exit_code": 0,
+      "rules_only": true,
+      "block_high": true,
+      "block_incomplete": true,
+      "confirmed_high": 0,
+      "incomplete": false,
+      "coverage_gaps": [],
+      "excluded_directories": 0,
+      "blocked": false,
+      "policy_sha256": null
+    },
+    {
+      "case": "add vendor/dep.rs",
+      "exit_code": 0,
+      "rules_only": true,
+      "block_high": true,
+      "block_incomplete": true,
+      "confirmed_high": 0,
+      "incomplete": false,
+      "coverage_gaps": [],
+      "excluded_directories": 1,
+      "blocked": false,
+      "policy_sha256": null
+    },
+    {
+      "case": "also add readme.txt",
+      "exit_code": 2,
+      "rules_only": true,
+      "block_high": true,
+      "block_incomplete": true,
+      "confirmed_high": 0,
+      "incomplete": true,
+      "coverage_gaps": [
+        "unsupported_format"
+      ],
+      "excluded_directories": 1,
+      "blocked": true,
+      "policy_sha256": null
+    }
+  ]
+}

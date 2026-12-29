@@ -1,16 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! First-run setup, full screen: the operator chooses the cloud model (which
-//! writes the code) and the local model (which reads sensitive files), sees
-//! what will be saved, and saves it. Declass has no default models: nothing
-//! is sent anywhere until both are chosen here (or one is deliberately
-//! skipped).
+//! Privacy-first setup. Discovery can list models on previously authorized
+//! loopback servers. Other listeners are shown without contacting them.
+//! Model settings and new network permissions have separate reviews.
 //!
 //! Like the settings screens, this holds no provider code: discovery, model
 //! listings, the ChatGPT sign-in and saving are the CLI's ([`SetupBackend`]),
 //! run on worker threads so the screen stays responsive. Saving goes through
 //! the audited owner-config path, and only after the review screen.
 
+mod landing;
+
 use crate::models::Job;
+use crate::term::safe;
 use ratatui::Frame;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
@@ -20,12 +21,14 @@ use ratatui::crossterm::event::{
 };
 use ratatui::crossterm::execute;
 use ratatui::crossterm::terminal::{EnterAlternateScreen, LeaveAlternateScreen};
-use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::layout::{Constraint, Flex, Layout, Margin, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Clear, Paragraph};
+use ratatui::widgets::{
+    Block, BorderType, Clear, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState, Tabs,
+};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// A cloud provider the operator can choose.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -71,11 +74,65 @@ pub struct LocalServer {
     pub needs_key: bool,
 }
 
+/// A listener identified by the OS, or a port explicitly requested by the owner.
+/// Its model list has not been read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Candidate {
+    pub label: String,
+    pub port: u16,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalKeyState {
+    None,
+    Configured,
+    NeedsReplacement,
+}
+
+/// Configured endpoint metadata only. Discovery never contacts this address.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavedLocal {
+    pub base_url: String,
+    pub host_port: String,
+    pub model: String,
+    pub key: LocalKeyState,
+}
+
+/// Effective permissions. Only literal IPv4 loopback ports enter discovery.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NetworkInfo {
+    pub local_ports: Vec<u16>,
+    pub destinations: Vec<String>,
+    pub configured: Option<SavedLocal>,
+    pub cloud_grants: usize,
+    pub missing_cloud: std::collections::BTreeMap<String, String>,
+    pub managed: bool,
+}
+
+impl NetworkInfo {
+    fn permits(&self, destination: &str) -> bool {
+        self.destinations
+            .iter()
+            .any(|d| d.eq_ignore_ascii_case(destination))
+            || destination
+                .strip_prefix("127.0.0.1:")
+                .and_then(|p| p.parse::<u16>().ok())
+                .is_some_and(|p| self.local_ports.contains(&p))
+    }
+}
+
 /// What setup found, before the operator chooses anything.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Found {
     pub providers: Vec<CloudProvider>,
     pub servers: Vec<LocalServer>,
+    pub pending: Vec<Candidate>,
+    /// Shortcuts for common ports when no live listener was identified.
+    pub presets: Vec<Candidate>,
+    pub network: Option<NetworkInfo>,
+    /// Local filenames are hints only, never selectable model IDs.
+    pub installed: Vec<String>,
+    pub local_required: bool,
     /// The owner config file the choices are saved to.
     pub config_path: String,
     /// Problems worth knowing first (the command sandbox is unavailable, ...).
@@ -126,6 +183,7 @@ impl std::fmt::Debug for Secret {
 /// credentials, owner-only, never in the configuration).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KeySource {
+    ConfiguredLocal,
     Env(String),
     Pasted(Secret),
 }
@@ -163,6 +221,7 @@ pub fn parse_key(input: &str) -> Result<Option<KeySource>, String> {
 /// Where a chosen key comes from, for the review.
 fn key_origin(key: &KeySource) -> String {
     match key {
+        KeySource::ConfiguredLocal => "existing endpoint credential".into(),
         KeySource::Env(name) => format!("key from ${name}"),
         KeySource::Pasted(_) => "key saved in Declass's credentials".to_owned(),
     }
@@ -211,6 +270,13 @@ pub struct Plan {
 /// What setup asks of the rest of Declass. Every method may block (network,
 /// browser); the screen calls them on worker threads. None may print.
 pub trait SetupBackend: Send + Sync {
+    /// Persist only the reviewed permission. A provider identifies a cloud grant.
+    fn grant_permission(
+        &self,
+        provider: Option<&str>,
+        destination: &str,
+    ) -> Result<Option<String>, String>;
+
     /// Keys in the environment, the ChatGPT sign-in, local servers on this
     /// machine's ports. Lists no cloud provider's models.
     fn scan(&self) -> Found;
@@ -255,7 +321,9 @@ pub fn run(backend: Arc<dyn SetupBackend>, session_follows: bool) -> std::io::Re
         if let Some(outcome) = wizard.outcome.take() {
             return Ok(outcome);
         }
-        if event::poll(Duration::from_millis(120))? {
+        // Only workers need animation and polling. Otherwise sleep until a
+        // key, paste or resize instead of redrawing a whole model catalog.
+        if !wizard.busy() || event::poll(Duration::from_millis(120))? {
             match event::read()? {
                 Event::Key(key) if key.kind != KeyEventKind::Release => wizard.key(key),
                 Event::Paste(text) => wizard.paste(&text),
@@ -285,10 +353,13 @@ impl Drop for Restore {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Step {
     Welcome,
+    Enterprise,
+    Permission,
     Cloud,
     SignIn,
     CloudKey,
     CloudModel,
+    CloudName,
     Local,
     LocalUrl,
     AllowHost,
@@ -311,6 +382,7 @@ enum CloudRow {
 /// One row of the local list.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum LocalRow {
+    Configured,
     Model {
         server: usize,
         model: String,
@@ -319,6 +391,7 @@ enum LocalRow {
     Locked {
         server: usize,
     },
+    Pending(u16),
     Other,
     Skip,
 }
@@ -338,6 +411,18 @@ pub struct Wizard {
     found: Option<Found>,
     scanning: Option<Job<Found>>,
     cursor: usize,
+    /// Remember the privacy choice across model lists and rescans.
+    privacy: usize,
+    cloud_fallback: bool,
+    /// Set during the delay and the single retry. Esc drops the pending request.
+    cloud_retry: Option<Instant>,
+    granting: Option<Job<Result<Option<String>, String>>>,
+    permission: String,
+    permission_cloud: Option<String>,
+    permission_visible: std::cell::Cell<bool>,
+    too_small: std::cell::Cell<bool>,
+    /// How many list choices fit, for paging and the scrollbar.
+    visible_rows: std::cell::Cell<usize>,
     /// The provider chosen on the cloud list.
     provider: Option<usize>,
     /// The key typed for it, when its own variable is not set.
@@ -359,7 +444,6 @@ pub struct Wizard {
     plan: Plan,
     /// Whether each side was decided (chosen or skipped).
     cloud_decided: bool,
-    local_decided: bool,
     message: Option<(Tone, String)>,
     saved: Vec<String>,
     ticks: usize,
@@ -384,6 +468,15 @@ impl Wizard {
             step: Step::Welcome,
             found: None,
             cursor: 0,
+            privacy: 0,
+            cloud_fallback: false,
+            cloud_retry: None,
+            granting: None,
+            permission: String::new(),
+            permission_cloud: None,
+            permission_visible: std::cell::Cell::new(false),
+            too_small: std::cell::Cell::new(false),
+            visible_rows: std::cell::Cell::new(0),
             provider: None,
             cloud_key: None,
             models: None,
@@ -398,7 +491,6 @@ impl Wizard {
             input: String::new(),
             plan: Plan::default(),
             cloud_decided: false,
-            local_decided: false,
             message: None,
             saved: Vec::new(),
             ticks: 0,
@@ -417,7 +509,9 @@ impl Wizard {
     /// Whether a worker is still running (tests wait on it).
     pub fn busy(&self) -> bool {
         self.scanning.is_some()
+            || self.granting.is_some()
             || self.listing.is_some()
+            || self.cloud_retry.is_some()
             || self.signing.is_some()
             || self.saving.is_some()
     }
@@ -425,15 +519,70 @@ impl Wizard {
     /// Collects finished workers.
     pub fn tick(&mut self) {
         self.ticks = self.ticks.wrapping_add(1);
+        if let Some(result) = self.granting.as_ref().and_then(Job::poll) {
+            self.granting = None;
+            match result.unwrap_or_else(|()| Err("Permission worker stopped".into())) {
+                Ok(warning) => {
+                    self.continue_after_grant();
+                    if let Some(warning) = warning {
+                        self.message = Some((Tone::Problem, warning));
+                    }
+                }
+                Err(error) => {
+                    self.message = Some((Tone::Problem, format!("Permission not saved: {error}")))
+                }
+            }
+        }
         if let Some(r) = self.scanning.as_ref().and_then(Job::poll) {
             self.scanning = None;
-            self.found = Some(r.unwrap_or_default());
-            self.cursor = 0;
+            let found = r.unwrap_or_else(|()| Found {
+                warnings: vec!["Discovery stopped. Press r to retry.".into()],
+                local_required: true,
+                ..Found::default()
+            });
+            if self.step == Step::Welcome {
+                if (found.local_required || found.owner_requires_top) && self.cursor == 0 {
+                    self.cursor = 1;
+                }
+            } else {
+                self.cursor = 0;
+            }
+            self.found = Some(found);
+        }
+        if self.listing.is_none() && self.cloud_retry.is_some_and(|due| Instant::now() >= due) {
+            self.list_cloud_models();
         }
         if let Some(r) = self.listing.as_ref().and_then(Job::poll) {
             self.listing = None;
+            let retried = self.cloud_retry.take().is_some();
             match r.unwrap_or_else(|()| Err("the listing stopped unexpectedly".into())) {
-                Ok(ids) if !ids.is_empty() => self.models = Some(ids),
+                Ok(ids) if !ids.is_empty() => {
+                    if self.step == Step::LocalModel
+                        && let Some(c) = self
+                            .configured()
+                            .filter(|c| c.base_url == self.local_draft.base_url)
+                    {
+                        self.cursor = ids.iter().position(|id| id == &c.model).unwrap_or(0);
+                    }
+                    self.models = Some(ids);
+                }
+                Err(e)
+                    if self.step == Step::CloudModel
+                        && !retried
+                        && matches!(
+                            e.as_str(),
+                            "timed out"
+                                | "connection refused"
+                                | "model listing read failed"
+                                | "HTTP 408"
+                                | "HTTP 500"
+                                | "HTTP 502"
+                                | "HTTP 503"
+                                | "HTTP 504"
+                        ) =>
+                {
+                    self.cloud_retry = Some(Instant::now() + Duration::from_millis(500));
+                }
                 Err(e) if unauthorized(&e) && self.step == Step::CloudModel => {
                     let label = self
                         .chosen_provider()
@@ -454,16 +603,32 @@ impl Wizard {
                     self.local_draft.key = None;
                     self.ask_key_env();
                 }
-                Ok(_) | Err(_) if self.step == Step::CloudModel => {
+                result if self.step == Step::CloudModel => {
+                    let reason = match result.as_deref() {
+                        Ok(_) => "No usable models listed",
+                        Err(e) if e == "HTTP 404" => "Model listing unavailable (HTTP 404)",
+                        Err(e) if e == "HTTP 429" => "Rate limited (HTTP 429)",
+                        Err(e) if e == "connection refused" => "Could not connect to provider",
+                        Err(e) if e == "model listing read failed" => "Incomplete model list",
+                        Err(e) if e == "timed out" => "Model listing timed out",
+                        Err(e) if e.contains("network.frontier.allow") => {
+                            "Blocked by network.frontier.allow"
+                        }
+                        _ => "Could not fetch models",
+                    };
                     // The provider listed nothing usable: its preset's model.
                     let fallback = self.chosen_provider().map(|p| p.default_model.clone());
                     match fallback.filter(|m| !m.is_empty()) {
                         Some(model) => {
                             self.message = Some((
-                                Tone::Info,
-                                "The provider's model list is unavailable; its usual model is offered."
-                                    .into(),
+                                Tone::Problem,
+                                if retried {
+                                    format!("{reason} after 2 attempts · r to retry")
+                                } else {
+                                    format!("{reason}. Preset only · r to retry")
+                                },
                             ));
+                            self.cloud_fallback = true;
                             self.models = Some(vec![model]);
                         }
                         None => {
@@ -536,6 +701,7 @@ impl Wizard {
     }
 
     fn go(&mut self, step: Step) {
+        self.permission_visible.set(false);
         self.step = step;
         self.cursor = 0;
         if step == Step::Review {
@@ -574,7 +740,7 @@ impl Wizard {
         if lifts && !lift {
             self.message = Some((
                 Tone::Problem,
-                "Saving lifts local-only: the cloud model gets your code and the task. Press y to save, or Esc to go back."
+                "Press y to save and allow the cloud model to receive your code and task, or Esc to go back."
                     .into(),
             ));
             return;
@@ -595,7 +761,7 @@ impl Wizard {
     }
 
     fn chosen_provider(&self) -> Option<&CloudProvider> {
-        Some(&self.found.as_ref()?.providers[self.provider?])
+        self.found.as_ref()?.providers.get(self.provider?)
     }
 
     fn cloud_rows(&self) -> Vec<CloudRow> {
@@ -614,8 +780,18 @@ impl Wizard {
     }
 
     fn local_rows(&self) -> Vec<LocalRow> {
+        if self.scanning.is_some() {
+            return Vec::new();
+        }
         let mut out = Vec::new();
         if let Some(found) = &self.found {
+            if found
+                .network
+                .as_ref()
+                .is_some_and(|n| n.configured.is_some())
+            {
+                out.push(LocalRow::Configured);
+            }
             for (server, s) in found.servers.iter().enumerate() {
                 for model in &s.models {
                     out.push(LocalRow::Model {
@@ -627,17 +803,34 @@ impl Wizard {
                     out.push(LocalRow::Locked { server });
                 }
             }
+            out.extend(
+                found
+                    .pending
+                    .iter()
+                    .chain(&found.presets)
+                    .map(|p| LocalRow::Pending(p.port)),
+            );
         }
         out.push(LocalRow::Other);
-        out.push(LocalRow::Skip);
+        if self.privacy != 1 {
+            out.push(LocalRow::Skip);
+        }
         out
+    }
+
+    fn manual_cloud(&self) -> bool {
+        self.cloud_fallback && self.chosen_provider().is_some_and(|p| !p.plan)
     }
 
     fn rows(&self) -> usize {
         match self.step {
+            Step::Welcome => 3,
             Step::Cloud => self.cloud_rows().len(),
             Step::Local => self.local_rows().len(),
-            Step::CloudModel => self.models.as_ref().map_or(0, Vec::len),
+            Step::CloudModel => self
+                .models
+                .as_ref()
+                .map_or(0, |m| m.len() + usize::from(self.manual_cloud())),
             // The listed models, then "Type a model name…".
             Step::LocalModel => self.models.as_ref().map_or(0, |m| m.len() + 1),
             _ => 0,
@@ -645,6 +838,7 @@ impl Wizard {
     }
 
     fn list_cloud_models(&mut self) {
+        self.cloud_fallback = false;
         let Some(p) = self.chosen_provider() else {
             return;
         };
@@ -656,7 +850,19 @@ impl Wizard {
         self.go(Step::CloudModel);
     }
 
+    fn needs_replacement(&self) -> bool {
+        self.configured().is_some_and(|c| {
+            c.base_url == self.local_draft.base_url && c.key == LocalKeyState::NeedsReplacement
+        })
+    }
+
     fn list_local_models(&mut self) {
+        if self.local_draft.key.is_none() && self.needs_replacement() {
+            self.key_refusal.clear();
+            self.key_rejected = false;
+            self.ask_key_env();
+            return;
+        }
         let (backend, choice) = (self.backend.clone(), self.local_draft.clone());
         self.models = None;
         self.listing = Some(Job::spawn(move || backend.local_models(&choice)));
@@ -664,10 +870,12 @@ impl Wizard {
     }
 
     pub fn paste(&mut self, text: &str) {
-        if matches!(
-            self.step,
-            Step::LocalUrl | Step::KeyEnv | Step::CloudKey | Step::ModelName
-        ) {
+        if !self.too_small.get()
+            && matches!(
+                self.step,
+                Step::LocalUrl | Step::KeyEnv | Step::CloudKey | Step::CloudName | Step::ModelName
+            )
+        {
             self.input.extend(text.chars().filter(|c| !c.is_control()));
         }
     }
@@ -675,7 +883,7 @@ impl Wizard {
     pub fn key(&mut self, key: KeyEvent) {
         let interrupt =
             key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL);
-        if self.step == Step::Saving {
+        if self.step == Step::Saving || self.granting.is_some() {
             return;
         }
         if self.step == Step::Saved && (interrupt || key.code == KeyCode::Char('q')) {
@@ -686,9 +894,15 @@ impl Wizard {
             self.outcome = Some(Outcome::Cancelled);
             return;
         }
+        if self.too_small.get() {
+            if key.code == KeyCode::Char('q') {
+                self.outcome = Some(Outcome::Cancelled);
+            }
+            return;
+        }
         let typing = matches!(
             self.step,
-            Step::LocalUrl | Step::KeyEnv | Step::CloudKey | Step::ModelName
+            Step::LocalUrl | Step::KeyEnv | Step::CloudKey | Step::CloudName | Step::ModelName
         );
         if typing {
             self.type_key(key);
@@ -705,19 +919,67 @@ impl Wizard {
                 self.review_scroll = (self.review_scroll + 1).min(self.review_view.get().1);
             }
             KeyCode::Char('y') if self.step == Step::Review => self.save(true),
+            KeyCode::Char('y')
+                if self.step == Step::Permission && self.permission_visible.get() =>
+            {
+                if self.can_grant() && key.kind == KeyEventKind::Press {
+                    let backend = self.backend.clone();
+                    let provider = self.permission_cloud.clone();
+                    let destination = self.permission.clone();
+                    self.message = None;
+                    self.granting = Some(Job::spawn(move || {
+                        backend.grant_permission(provider.as_deref(), &destination)
+                    }));
+                }
+            }
+            KeyCode::Char('n') if matches!(self.step, Step::Permission) => self.back(),
+            KeyCode::Home if self.step == Step::Review => self.review_scroll = 0,
+            KeyCode::End if self.step == Step::Review => {
+                self.review_scroll = self.review_view.get().1
+            }
+            KeyCode::PageDown if self.visible_rows.get() > 0 => {
+                self.cursor =
+                    (self.cursor + self.visible_rows.get()).min(self.rows().saturating_sub(1));
+            }
+            KeyCode::PageUp if self.visible_rows.get() > 0 => {
+                self.cursor = self.cursor.saturating_sub(self.visible_rows.get());
+            }
+            KeyCode::Home if self.rows() > 0 => self.cursor = 0,
+            KeyCode::End if self.rows() > 0 => self.cursor = self.rows() - 1,
             KeyCode::Up | KeyCode::Char('k') => self.cursor = self.cursor.saturating_sub(1),
             KeyCode::Down | KeyCode::Char('j') => {
                 self.cursor = (self.cursor + 1).min(self.rows().saturating_sub(1));
             }
-            KeyCode::Char('r') if matches!(self.step, Step::Cloud | Step::Local) => {
+            KeyCode::Char('r' | 'R')
+                if self.listing.is_none()
+                    && self.cloud_retry.is_none()
+                    && matches!(self.step, Step::CloudModel | Step::LocalModel) =>
+            {
+                self.message = None;
+                if self.step == Step::CloudModel {
+                    self.list_cloud_models();
+                } else {
+                    self.list_local_models();
+                }
+            }
+            KeyCode::Char('r' | 'R')
+                if self.scanning.is_none()
+                    && matches!(self.step, Step::Welcome | Step::Cloud | Step::Local) =>
+            {
                 let backend = self.backend.clone();
                 self.found = None;
                 self.scanning = Some(Job::spawn(move || backend.scan()));
                 self.message = None;
             }
             KeyCode::Esc => self.back(),
-            KeyCode::Enter => self.enter(),
-            KeyCode::Char('y') if matches!(self.step, Step::AllowHost | Step::Plaintext) => {
+            KeyCode::Enter if !matches!(self.step, Step::AllowHost | Step::Plaintext) => {
+                self.enter()
+            }
+            KeyCode::Char('y')
+                if matches!(self.step, Step::AllowHost | Step::Plaintext)
+                    && self.permission_visible.get()
+                    && key.kind == KeyEventKind::Press =>
+            {
                 self.enter()
             }
             KeyCode::Char('n') if matches!(self.step, Step::AllowHost | Step::Plaintext) => {
@@ -752,9 +1014,13 @@ impl Wizard {
                 self.outcome = Some(Outcome::Cancelled);
                 return;
             }
-            Step::Cloud => Step::Welcome,
+            Step::Cloud | Step::Enterprise => Step::Welcome,
+            Step::Permission if self.permission_cloud.is_some() => Step::Cloud,
+            Step::Permission => Step::Local,
+            Step::Local if self.privacy == 1 => Step::Welcome,
             Step::SignIn | Step::CloudModel | Step::CloudKey => {
                 self.listing = None;
+                self.cloud_retry = None;
                 self.signing = None;
                 Step::Cloud
             }
@@ -764,6 +1030,7 @@ impl Wizard {
                 self.listing = None;
                 Step::Local
             }
+            Step::CloudName => Step::CloudModel,
             Step::ModelName => Step::LocalModel,
             Step::Review => Step::Local,
             Step::Saving | Step::Saved => return,
@@ -772,6 +1039,15 @@ impl Wizard {
         self.go(to);
         // Back on the row that was chosen, not at the top of the list.
         self.cursor = match (to, from) {
+            (Step::Welcome, _) => Some(self.privacy),
+            (Step::Local, Step::Permission) => self.local_rows().iter().position(|row| match row {
+                LocalRow::Configured => self
+                    .configured()
+                    .is_some_and(|c| c.host_port == self.permission),
+                LocalRow::Pending(port) => self.permission == format!("127.0.0.1:{port}"),
+                LocalRow::Other => true,
+                _ => false,
+            }),
             (Step::Cloud, _) => self.cloud_rows().iter().position(|r| match r {
                 CloudRow::Provider(i) => Some(*i) == self.provider,
                 CloudRow::Skip => self.cloud_decided && self.plan.cloud.is_none(),
@@ -781,6 +1057,9 @@ impl Wizard {
                 let at = |want: LocalRow| rows.iter().position(|r| *r == want);
                 match &self.plan.local {
                     None => at(LocalRow::Skip),
+                    Some(c) if self.configured().is_some_and(|s| s.base_url == c.base_url) => {
+                        at(LocalRow::Configured)
+                    }
                     Some(c) => self
                         .found
                         .as_ref()
@@ -794,6 +1073,13 @@ impl Wizard {
                         })
                         .or_else(|| at(LocalRow::Other)),
                 }
+            }
+            (Step::Local, _)
+                if self
+                    .configured()
+                    .is_some_and(|c| c.base_url == self.local_draft.base_url) =>
+            {
+                Some(0)
             }
             (Step::Local, from) => {
                 let rows = self.local_rows();
@@ -814,14 +1100,121 @@ impl Wizard {
         .unwrap_or(0);
     }
 
+    fn configured(&self) -> Option<&SavedLocal> {
+        self.found.as_ref()?.network.as_ref()?.configured.as_ref()
+    }
+
+    fn continue_after_grant(&mut self) {
+        let Some(network) = self.found.as_mut().and_then(|f| f.network.as_mut()) else {
+            return;
+        };
+        if let Some(name) = &self.permission_cloud {
+            network.missing_cloud.remove(name);
+            network.cloud_grants += 1;
+            // Return to the same provider and follow its normal key/list flow.
+            self.back();
+            self.enter();
+        } else {
+            network.destinations.push(self.permission.clone());
+            if self.url_info.is_some() {
+                // A LAN host and plaintext still require separate consent.
+                self.choose_url(self.local_draft.base_url.clone());
+            } else {
+                self.go(Step::Local);
+                let backend = self.backend.clone();
+                self.found = None;
+                self.scanning = Some(Job::spawn(move || backend.scan()));
+            }
+        }
+    }
+
+    fn can_grant(&self) -> bool {
+        !self.permission.is_empty()
+            && self
+                .found
+                .as_ref()
+                .and_then(|f| f.network.as_ref())
+                .is_some_and(|n| {
+                    !n.managed
+                        && match &self.permission_cloud {
+                            Some(name) => n.missing_cloud.get(name) == Some(&self.permission),
+                            None => !n.permits(&self.permission),
+                        }
+                })
+    }
+
+    fn review_permission(&mut self, destination: String) {
+        self.permission_cloud = None;
+        self.permission = destination;
+        self.go(Step::Permission);
+    }
+
+    fn choose_url(&mut self, url: String) {
+        let info = match self.backend.check_url(&url) {
+            Ok(info) => info,
+            Err(e) => {
+                self.message = Some((Tone::Problem, e));
+                return;
+            }
+        };
+        let configured = self
+            .configured()
+            .is_some_and(|c| c.base_url == url && c.key == LocalKeyState::Configured);
+        self.local_draft = LocalChoice {
+            base_url: url,
+            key: configured.then_some(KeySource::ConfiguredLocal),
+            ..LocalChoice::default()
+        };
+        let loopback = info.loopback;
+        let destination = info.host_port.clone();
+        self.url_info = Some(info);
+        if self
+            .found
+            .as_ref()
+            .and_then(|f| f.network.as_ref())
+            .is_some_and(|n| !n.permits(&destination))
+        {
+            self.review_permission(destination);
+        } else if loopback {
+            self.list_local_models();
+        } else {
+            self.go(Step::AllowHost);
+        }
+    }
+
     fn enter(&mut self) {
+        if self.scanning.is_some() && matches!(self.step, Step::Local | Step::Cloud) {
+            // A refresh has cleared the list. Do not choose an invisible
+            // manual/skip row or enter review with incomplete policy data.
+            return;
+        }
         self.message = None;
         match self.step {
             Step::Welcome => {
-                if self.found.is_some() {
-                    self.go(Step::Cloud);
+                if self.cursor == 2 {
+                    self.privacy = 2;
+                    self.go(Step::Enterprise);
+                    return;
                 }
+                let Some(found) = &self.found else { return };
+                if found.local_required && self.cursor == 0 {
+                    self.cursor = 1;
+                    return;
+                }
+                self.privacy = self.cursor;
+                self.plan = Plan::default();
+                self.cloud_key = None;
+                self.provider = None;
+                self.local_draft = LocalChoice::default();
+                self.cloud_decided = self.privacy == 1;
+                self.go(if self.cloud_decided {
+                    Step::Local
+                } else {
+                    Step::Cloud
+                });
             }
+            Step::Enterprise => self.back(),
+            Step::Permission => {} // Enter never grants access.
             Step::Cloud => {
                 let rows = self.cloud_rows();
                 match rows.get(self.cursor).copied() {
@@ -829,7 +1222,16 @@ impl Wizard {
                         let p = &self.found.as_ref().expect("rows need a scan").providers[i];
                         self.provider = Some(i);
                         self.cloud_key = None;
-                        if p.plan && !p.signed_in {
+                        if let Some(destination) = self
+                            .found
+                            .as_ref()
+                            .and_then(|f| f.network.as_ref())
+                            .and_then(|n| n.missing_cloud.get(&p.name))
+                        {
+                            self.permission_cloud = Some(p.name.clone());
+                            self.permission = destination.clone();
+                            self.go(Step::Permission);
+                        } else if p.plan && !p.signed_in {
                             *self.sign_in_url.lock().unwrap() = None;
                             let (backend, url) = (self.backend.clone(), self.sign_in_url.clone());
                             self.signing = Some(Job::spawn(move || {
@@ -851,17 +1253,32 @@ impl Wizard {
                     None => {}
                 }
             }
-            Step::CloudModel => {
-                let (Some(models), Some(p)) = (&self.models, self.chosen_provider()) else {
+            Step::CloudModel | Step::CloudName => {
+                let Some(p) = self.chosen_provider() else {
                     return;
                 };
-                let Some(model) = models.get(self.cursor) else {
-                    return;
+                let model = if self.step == Step::CloudName {
+                    let id = self.input.trim();
+                    if id.is_empty() {
+                        return;
+                    }
+                    id.to_owned()
+                } else {
+                    let Some(models) = &self.models else { return };
+                    if self.cursor == models.len() && self.manual_cloud() {
+                        self.input.clear();
+                        self.go(Step::CloudName);
+                        return;
+                    }
+                    let Some(id) = models.get(self.cursor) else {
+                        return;
+                    };
+                    id.clone()
                 };
                 self.plan.cloud = Some(CloudChoice {
                     provider: p.name.clone(),
                     label: p.label.clone(),
-                    model: model.clone(),
+                    model,
                     key: self.cloud_key.clone(),
                 });
                 self.cloud_decided = true;
@@ -891,7 +1308,6 @@ impl Wizard {
                         allow_host: None,
                         plaintext: false,
                     });
-                    self.local_decided = true;
                     self.go(Step::Review);
                 }
                 Some(LocalRow::Locked { server }) => {
@@ -903,6 +1319,14 @@ impl Wizard {
                     self.key_refusal.clear();
                     self.key_rejected = false;
                     self.ask_key_env();
+                }
+                Some(LocalRow::Configured) => {
+                    let url = self.configured().expect("saved row").base_url.clone();
+                    self.choose_url(url);
+                }
+                Some(LocalRow::Pending(port)) => {
+                    self.url_info = None;
+                    self.review_permission(format!("127.0.0.1:{port}"));
                 }
                 Some(LocalRow::Other) => {
                     self.input.clear();
@@ -918,7 +1342,6 @@ impl Wizard {
                         return;
                     }
                     self.plan.local = None;
-                    self.local_decided = true;
                     self.go(Step::Review);
                 }
                 None => {}
@@ -928,22 +1351,7 @@ impl Wizard {
                 if url.is_empty() {
                     return;
                 }
-                match self.backend.check_url(&url) {
-                    Ok(info) => {
-                        self.local_draft = LocalChoice {
-                            base_url: url,
-                            ..LocalChoice::default()
-                        };
-                        let loopback = info.loopback;
-                        self.url_info = Some(info);
-                        if loopback {
-                            self.list_local_models();
-                        } else {
-                            self.go(Step::AllowHost);
-                        }
-                    }
-                    Err(e) => self.message = Some((Tone::Problem, e)),
-                }
+                self.choose_url(url);
             }
             Step::AllowHost => {
                 let info = self.url_info.clone().expect("a checked address");
@@ -966,11 +1374,9 @@ impl Wizard {
                 let mut choice = self.local_draft.clone();
                 choice.model = model;
                 self.plan.local = Some(choice);
-                self.local_decided = true;
                 self.go(Step::Review);
             }
-            // Asked only once the server refused to answer without a key, so
-            // there is no "none".
+            // A rejected or unverified credential needs an explicit replacement.
             Step::KeyEnv => match parse_key(&self.input) {
                 Ok(Some(key)) => {
                     self.local_draft.key = Some(key);
@@ -979,8 +1385,11 @@ impl Wizard {
                 Ok(None) => {
                     self.message = Some((
                         Tone::Problem,
-                        "This server answers only with a key. Paste it, type $VARIABLE, or press Esc to choose another server."
-                            .into(),
+                        if self.needs_replacement() {
+                            "Paste a replacement key, type $VARIABLE, or press Esc to choose another server."
+                        } else {
+                            "This server answers only with a key. Paste it, type $VARIABLE, or press Esc to choose another server."
+                        }.into(),
                     ))
                 }
                 Err(e) => self.message = Some((Tone::Problem, e)),
@@ -1000,7 +1409,6 @@ impl Wizard {
                 let mut choice = self.local_draft.clone();
                 choice.model = model.clone();
                 self.plan.local = Some(choice);
-                self.local_decided = true;
                 self.go(Step::Review);
             }
             Step::Review => self.save(false),
@@ -1014,8 +1422,7 @@ impl Wizard {
         }
     }
 
-    /// Asks for the local server's key, once it refused to answer without
-    /// one ([`Self::key_refusal`]).
+    /// Ask for a credential after rejection or when the saved key cannot be used.
     fn ask_key_env(&mut self) {
         self.input.clear();
         self.go(Step::KeyEnv);
@@ -1026,7 +1433,7 @@ impl Wizard {
     fn message_inline(&self) -> bool {
         matches!(
             self.step,
-            Step::LocalUrl | Step::KeyEnv | Step::CloudKey | Step::ModelName
+            Step::LocalUrl | Step::KeyEnv | Step::CloudKey | Step::CloudName | Step::ModelName
         )
     }
 
@@ -1038,19 +1445,28 @@ impl Wizard {
     pub fn draw(&self, f: &mut Frame) {
         let area = f.area();
         f.render_widget(Clear, area);
-        let width = area.width.min(96);
-        let x = area.x + (area.width - width) / 2;
-        let outer = Rect::new(x, area.y, width, area.height);
-        let block = Block::bordered()
-            .border_type(BorderType::Rounded)
-            .border_style(Style::new().fg(Color::DarkGray))
-            .title(Line::from(vec![
-                Span::styled(" declass ", Style::new().add_modifier(Modifier::BOLD)),
-                Span::styled("setup ", Style::new().fg(Color::DarkGray)),
-            ]));
-        let inner = block.inner(outer);
-        f.render_widget(block, outer);
-        let content = inner.inner(ratatui::layout::Margin::new(2, 1));
+        self.too_small.set(area.width < 30 || area.height < 11);
+        self.visible_rows.set(0);
+        if self.too_small.get() {
+            self.permission_visible.set(false);
+            self.review_view.set((true, 0));
+            f.render_widget(Paragraph::new("Resize to 30 × 11 or larger"), area);
+            return;
+        }
+        let content = self.frame(f);
+        if self.step == Step::Welcome {
+            self.landing(f, content);
+        } else {
+            self.draw_step(f, content);
+        }
+        if !crate::term::colour(true) {
+            for cell in f.buffer_mut().content.iter_mut() {
+                cell.set_fg(Color::Reset).set_bg(Color::Reset);
+            }
+        }
+    }
+
+    fn draw_step(&self, f: &mut Frame, content: Rect) {
         let width = usize::from(content.width);
         // The message takes the rows it wraps to (at most four), only when there is one.
         let message_lines: Vec<Line<'static>> = match &self.message {
@@ -1090,65 +1506,80 @@ impl Wizard {
             Constraint::Length(1),
         ])
         .areas(content);
-        f.render_widget(Paragraph::new(self.steps_line()), steps);
-        // Folded to the width here, so that lists know the rows they take.
-        f.render_widget(
-            Paragraph::new({
-                let mut lines = self.body(usize::from(body.width), usize::from(body.height));
-                lines.extend(inline);
-                lines
-            }),
-            body,
-        );
+        self.steps(f, steps);
+        let mut lines = self.body(usize::from(body.width), usize::from(body.height));
+        lines.extend(inline);
+        if matches!(
+            self.step,
+            Step::Permission | Step::AllowHost | Step::Plaintext
+        ) {
+            self.permission_visible
+                .set(lines.len() <= usize::from(body.height));
+        }
+        f.render_widget(Paragraph::new(lines), body);
+        let visible = self.visible_rows.get();
+        let (total, position) = if self.step == Step::Review {
+            (self.review_view.get().1 + 1, self.review_scroll)
+        } else if visible > 0 && visible < self.rows() {
+            (self.rows(), self.cursor)
+        } else {
+            (0, 0)
+        };
+        if total > 1 {
+            let track = Rect::new(body.right(), body.y, 1, body.height);
+            let bar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+                .begin_symbol(None)
+                .end_symbol(None)
+                .thumb_style(Style::new().fg(Color::LightCyan));
+            f.render_stateful_widget(
+                bar,
+                track,
+                &mut ScrollbarState::new(total).position(position),
+            );
+        }
         f.render_widget(Paragraph::new(message_lines), message);
+        let hints = self.hints();
+        let help = if Line::raw(&hints).width() <= footer.width.into() {
+            hints
+        } else {
+            match self.step {
+                Step::Cloud | Step::Local => "↑↓  Enter  r scan  Esc".into(),
+                Step::CloudModel | Step::LocalModel => "↑↓ Enter  r refresh  Esc".into(),
+                Step::Review if self.review_view.get().0 && footer.width < 40 => {
+                    "↑↓ scroll · grow to save".into()
+                }
+                Step::Review if !self.review_view.get().0 && !self.lifts_top() => {
+                    "Enter save · Esc back".into()
+                }
+                Step::LocalUrl
+                | Step::CloudKey
+                | Step::CloudName
+                | Step::ModelName
+                | Step::KeyEnv => "Enter continue · Esc back".into(),
+                _ => hints,
+            }
+        };
         f.render_widget(
-            Paragraph::new(Line::styled(self.hints(), Style::new().fg(Color::DarkGray))),
+            Line::styled(help, Style::new().fg(Color::LightCyan)),
             footer,
         );
     }
 
-    fn steps_line(&self) -> Line<'static> {
-        let current = match self.step {
-            Step::Welcome => 0,
-            Step::Cloud | Step::SignIn | Step::CloudKey | Step::CloudModel => 1,
-            Step::Local
-            | Step::LocalUrl
-            | Step::AllowHost
-            | Step::Plaintext
-            | Step::KeyEnv
-            | Step::LocalModel
-            | Step::ModelName => 2,
-            Step::Review | Step::Saving | Step::Saved => 3,
-        };
-        let mut spans = Vec::new();
-        for (i, name) in ["Welcome", "Cloud model", "Local model", "Review"]
-            .into_iter()
-            .enumerate()
-        {
-            if i > 0 {
-                spans.push(Span::styled("  ›  ", Style::new().fg(Color::DarkGray)));
-            }
-            let style = if i == current {
-                Style::new().add_modifier(Modifier::BOLD)
-            } else if i < current {
-                Style::new().fg(Color::Green)
-            } else {
-                Style::new().fg(Color::DarkGray)
-            };
-            spans.push(Span::styled(name, style));
-        }
-        Line::from(spans)
-    }
-
     fn hints(&self) -> String {
         match self.step {
-            Step::Welcome => "Enter start · q quit",
+            Step::Welcome => unreachable!(),
+            Step::Enterprise => "Enter or Esc back · q quit",
+            Step::Permission if self.granting.is_some() => "Saving permission…",
+            Step::Permission if !self.can_grant() => "Esc back · q quit",
+            Step::Permission | Step::AllowHost | Step::Plaintext if !self.permission_visible.get() => "Enlarge to review · Esc back",
+            Step::Permission => "y allow and continue · Esc cancel",
             Step::Cloud | Step::Local => {
-                "↑↓ move · Enter choose · r look again · Esc back · q quit"
+                "↑↓ move · Enter choose · r rescan · Esc back · q quit"
             }
-            Step::CloudModel | Step::LocalModel => "↑↓ move · Enter choose · Esc back · q quit",
+            Step::CloudModel | Step::LocalModel if self.models.is_none() => "Esc back · q quit",
+            Step::CloudModel | Step::LocalModel => "↑↓ move · Enter choose · r refresh · Esc back · q quit",
             Step::SignIn => "Esc cancel · q quit",
-            Step::LocalUrl | Step::ModelName => "type or paste · Enter continue · Esc back",
+            Step::LocalUrl | Step::CloudName | Step::ModelName => "type or paste · Enter continue · Esc back",
             Step::CloudKey => "paste the key, or $VARIABLE · Enter continue · Esc back",
             Step::KeyEnv => "paste the key, or $VARIABLE · Enter continue · Esc another server",
             Step::AllowHost | Step::Plaintext => "y allow · n don't · Esc back",
@@ -1192,8 +1623,9 @@ impl Wizard {
             l.pop();
         }
         let shown = window(&heights, self.cursor, height.saturating_sub(used(l)));
+        self.visible_rows.set(shown.len());
         let (above, below) = (shown.start, rows.len() - shown.end);
-        let more = Style::new().fg(Color::DarkGray);
+        let more = Style::new();
         if above > 0 {
             l.push(Line::styled(format!("    ↑ {above} more"), more));
         }
@@ -1219,7 +1651,7 @@ impl Wizard {
         let (shown, max) = scrolled(lines.len(), self.review_scroll, height);
         let (above, below) = (shown.start, lines.len() - shown.end);
         self.review_view.set((above > 0 || below > 0, max));
-        let more = Style::new().fg(Color::DarkGray);
+        let more = Style::new();
         let mut out = Vec::new();
         if above > 0 {
             out.push(Line::styled(format!("    ↑ {above} more"), more));
@@ -1232,88 +1664,102 @@ impl Wizard {
     }
 
     fn text(&self, width: usize, height: usize) -> Vec<Line<'static>> {
-        let dim = Style::new().fg(Color::DarkGray);
+        let dim = Style::new();
         let bold = Style::new().add_modifier(Modifier::BOLD);
         let mut l: Vec<Line<'static>> = Vec::new();
         match self.step {
-            Step::Welcome => {
-                l.push(Line::styled("Welcome to Declass.", bold));
-                l.push(Line::default());
-                l.push(Line::from("Declass works with two models:"));
-                l.push(Line::from(vec![
-                    Span::styled("  Cloud model  ", bold),
-                    Span::raw("writes the code. It never opens your sensitive files."),
-                ]));
-                l.push(Line::from(vec![
-                    Span::styled("  Local model  ", bold),
-                    Span::raw("runs on your machine and reads them for it."),
-                ]));
+            Step::Welcome => unreachable!(),
+            Step::Enterprise => {
+                l.push(Line::styled("Managed enterprise", bold));
                 l.push(Line::default());
                 l.push(Line::from(
-                    "Nothing is saved or sent anywhere until you choose here.",
+                    "Ask your administrator for the Enterprise build and a signed device policy.",
+                ));
+                l.push(Line::from(
+                    "On an enrolled device, check the installation with",
                 ));
                 l.push(Line::default());
-                match &self.found {
-                    None => l.push(Line::styled(
-                        format!(
-                            "{} Looking for API keys and local model servers…",
-                            self.spinner()
-                        ),
-                        dim,
-                    )),
-                    Some(found) => {
-                        let keys: Vec<_> = found
-                            .providers
-                            .iter()
-                            .filter(|p| p.ready())
-                            .map(|p| p.label.clone())
-                            .collect();
-                        l.push(Line::from(vec![
-                            Span::styled("Found  ", dim),
-                            Span::raw(if keys.is_empty() {
-                                "no cloud API keys in your environment".to_owned()
-                            } else {
-                                format!("keys for {}", keys.join(", "))
-                            }),
-                        ]));
-                        let servers: Vec<_> = found
-                            .servers
-                            .iter()
-                            .filter(|s| !s.models.is_empty())
-                            .map(|s| format!("{} ({})", s.backend, s.base_url))
-                            .collect();
-                        l.push(Line::from(vec![
-                            Span::styled("       ", dim),
-                            Span::raw(if servers.is_empty() {
-                                "no local model server on this machine".to_owned()
-                            } else {
-                                servers.join(", ")
-                            }),
-                        ]));
-                        for w in &found.warnings {
-                            l.push(Line::styled(
-                                format!("!  {w}"),
-                                Style::new().fg(Color::Yellow),
-                            ));
-                        }
-                        l.push(Line::default());
-                        l.push(Line::styled(
-                            format!("Your choices are saved to {}.", found.config_path),
-                            dim,
-                        ));
+                l.push(Line::styled(
+                    "  declass-enterprise policy check",
+                    Style::new().fg(Color::LightCyan),
+                ));
+                l.push(Line::default());
+                l.push(Line::from("This setup configures the standard CLI only."));
+            }
+            Step::Permission => {
+                let cloud = self.permission_cloud.is_some();
+                let (label, channel) = if cloud {
+                    ("cloud", "frontier")
+                } else {
+                    ("local", "local")
+                };
+                l.push(Line::styled(
+                    format!("Review {label} network permission"),
+                    bold,
+                ));
+                l.push(Line::default());
+                l.push(Line::styled(
+                    format!("{}  ·  network.{channel}.allow", self.permission),
+                    Style::new().fg(Color::Yellow),
+                ));
+                l.push(Line::default());
+                if cloud && self.can_grant() {
+                    l.push(Line::from("Allow cloud model listings and requests to this host and port. This lets Declass send your API key, tasks and shared code to the provider."));
+                    l.push(Line::default());
+                    l.push(Line::styled(
+                        "Press y to allow and continue to model selection.",
+                        bold,
+                    ));
+                    l.push(Line::from(
+                        "The permission persists even if you cancel setup.",
+                    ));
+                } else if self.can_grant() && self.url_info.as_ref().is_some_and(|i| !i.loopback) {
+                    l.push(Line::from("Allow model listings and requests to this exact host and port. The local model can receive code and protected files."));
+                    if self.url_info.as_ref().is_some_and(|i| i.plaintext) {
+                        l.push(Line::styled("Plain HTTP exposes keys and content on the network. Prefer HTTPS or an SSH tunnel.", Style::new().fg(Color::Yellow)));
                     }
+                    if let Some(saved) =
+                        self.configured().filter(|c| c.host_port != self.permission)
+                    {
+                        l.push(Line::styled(format!("Saved server  {} · Esc to choose it instead. Credentials stay with the saved URL.",saved.host_port), Style::new().fg(Color::Yellow)));
+                    }
+                    l.push(Line::default());
+                    l.push(Line::from(
+                        "This permission persists even if you cancel setup.",
+                    ));
+                    l.push(Line::styled(
+                        "Press y to allow and continue to server review.",
+                        bold,
+                    ));
+                } else if self.can_grant() {
+                    l.push(Line::from("Allow Declass to list models and send local model requests to this port. A chosen model can receive code and protected files."));
+                    l.push(Line::from("Check which service owns this port. Permission applies to any service that listens there, even after a restart."));
+                    l.push(Line::default());
+                    l.push(Line::styled("Press y to allow and discover models.", bold));
+                    l.push(Line::from(
+                        "This permission persists even if you cancel setup.",
+                    ));
+                } else {
+                    l.push(Line::from("This device has a managed policy. Ask your administrator to authorize the address above, then reopen Declass."));
                 }
             }
             Step::Cloud => {
                 l.push(Line::styled("Which cloud model writes the code?", bold));
                 l.push(Line::styled(
-                    "Your code and the task go to this provider. Sensitive files never do.",
+                    "This provider receives your task and the code shared with it.",
                     dim,
                 ));
                 l.push(Line::default());
                 match &self.found {
                     None => l.push(Line::styled(format!("{} Looking…", self.spinner()), dim)),
                     Some(found) => {
+                        if found.network.as_ref().is_some_and(|n| n.cloud_grants == 0) {
+                            l.push(Line::styled(
+                                "Cloud access blocked · no hosts in network.frontier.allow",
+                                Style::new().fg(Color::Yellow),
+                            ));
+                            l.push(Line::default());
+                        }
                         let mut rows = Vec::new();
                         for (i, row) in self.cloud_rows().into_iter().enumerate() {
                             let (mark, label, note) = match row {
@@ -1335,8 +1781,13 @@ impl Wizard {
                                 CloudRow::Skip => (
                                     " ",
                                     "No cloud model".to_owned(),
-                                    "everything stays on this machine (local-only)".to_owned(),
+                                    "use a local model only".to_owned(),
                                 ),
+                            };
+                            let label = if width >= 72 {
+                                format!("{label:<27}")
+                            } else {
+                                label
                             };
                             rows.push(self.row(i, mark, &label, &note));
                         }
@@ -1379,6 +1830,10 @@ impl Wizard {
                 l.push(Line::styled(title, bold));
                 l.push(Line::default());
                 match &self.models {
+                    None if self.cloud_retry.is_some() => l.push(Line::styled(
+                        format!("{} Retrying model list… (2 of 2)", self.spinner()),
+                        bold,
+                    )),
                     None => l.push(Line::styled(
                         format!("{} Listing models…", self.spinner()),
                         dim,
@@ -1388,10 +1843,28 @@ impl Wizard {
                             .iter()
                             .enumerate()
                             .map(|(i, m)| {
-                                self.row(i, " ", m, if i == 0 { "suggested" } else { "" })
+                                self.row(
+                                    i,
+                                    " ",
+                                    m,
+                                    if self.step == Step::CloudModel && self.cloud_fallback {
+                                        "unverified preset"
+                                    } else if i == 0 {
+                                        "suggested"
+                                    } else {
+                                        ""
+                                    },
+                                )
                             })
                             .collect();
-                        if self.step == Step::LocalModel {
+                        if self.step == Step::CloudModel && self.manual_cloud() {
+                            rows.push(self.row(
+                                models.len(),
+                                " ",
+                                "Type a model ID…",
+                                "use an exact ID from your plan",
+                            ));
+                        } else if self.step == Step::LocalModel {
                             rows.push(self.row(
                                 models.len(),
                                 " ",
@@ -1404,42 +1877,96 @@ impl Wizard {
                 }
             }
             Step::Local => {
-                l.push(Line::styled(
-                    "Which local model reads your sensitive files?",
-                    bold,
-                ));
-                l.push(Line::styled(
-                    "Files such as .env, data and logs are read only by this model, on this machine or a server you control.",
-                    dim,
-                ));
+                let (title, explanation) = if self.plan.cloud.is_none() {
+                    (
+                        "Which local model should run your task?",
+                        "This model handles code and protected files. No cloud model is used.",
+                    )
+                } else {
+                    (
+                        "Which local model reads your sensitive files?",
+                        "Use a server you trust with protected files such as .env, data and logs.",
+                    )
+                };
+                l.push(Line::styled(title, bold));
+                l.push(Line::styled(explanation, dim));
                 l.push(Line::default());
                 match &self.found {
                     None => l.push(Line::styled(format!("{} Looking…", self.spinner()), dim)),
                     Some(found) => {
-                        let serving = found
+                        let warn = Style::new().fg(Color::Yellow);
+                        let before = l.len();
+                        if !found.pending.is_empty() {
+                            l.push(Line::styled(
+                                "Select a port to review its network permission.",
+                                warn,
+                            ));
+                        }
+                        for hint in &found.idle {
+                            l.push(Line::styled(hint.clone(), warn));
+                        }
+                        for s in found
                             .servers
                             .iter()
-                            .any(|s| !s.models.is_empty() || s.needs_key);
-                        for hint in &found.idle {
-                            l.push(Line::styled(hint.clone(), Style::new().fg(Color::Yellow)));
+                            .filter(|s| s.models.is_empty() && !s.needs_key)
+                        {
+                            l.push(Line::styled(
+                                format!("{} · no compatible chat models listed", s.backend),
+                                warn,
+                            ));
                         }
-                        if !found.idle.is_empty() {
-                            l.push(Line::styled("Then press r to look again.", dim));
-                            l.push(Line::default());
-                        } else if !serving {
+                        if found.servers.is_empty() && self.configured().is_none() {
+                            for hint in found.installed.iter().take(3) {
+                                l.push(Line::from(format!("On disk  {hint}")));
+                            }
+                            if found.idle.is_empty() && found.pending.is_empty() {
+                                if found
+                                    .network
+                                    .as_ref()
+                                    .is_some_and(|n| n.local_ports.is_empty())
+                                {
+                                    l.push(Line::styled("No loopback ports authorized. Review a port or enter a URL.", warn));
+                                }
+                                l.push(Line::from("Start your server, then press r to rescan."));
+                            }
+                        }
+                        if !found.presets.is_empty() && self.configured().is_none() {
                             l.push(Line::styled(
-                                "No local model server found on this machine. Install Ollama (https://ollama.com),",
-                                Style::new().fg(Color::Yellow),
+                                "Common ports · verify your server before granting access",
+                                bold,
                             ));
-                            l.push(Line::styled(
-                                "run `ollama pull qwen3:8b`, then press r. LM Studio, llama.cpp, vLLM and others work too.",
-                                Style::new().fg(Color::Yellow),
-                            ));
+                        }
+                        if l.len() > before {
                             l.push(Line::default());
                         }
                         let mut rows = Vec::new();
                         for (i, row) in self.local_rows().into_iter().enumerate() {
                             match row {
+                                LocalRow::Configured => {
+                                    let c = self.configured().expect("saved row");
+                                    let permitted = found
+                                        .network
+                                        .as_ref()
+                                        .is_some_and(|n| n.permits(&c.host_port));
+                                    rows.push(self.row(
+                                        i,
+                                        if permitted { " " } else { "!" },
+                                        &format!(
+                                            "Saved · {} · {}",
+                                            safe(&c.model),
+                                            safe(&c.base_url)
+                                        ),
+                                        if !permitted {
+                                            "review network permission"
+                                        } else if c.key == LocalKeyState::NeedsReplacement {
+                                            "enter a new key"
+                                        } else if c.key == LocalKeyState::Configured {
+                                            "list with configured key"
+                                        } else {
+                                            "list models"
+                                        },
+                                    ));
+                                }
                                 LocalRow::Model { server, model } => {
                                     let s = &found.servers[server];
                                     let note = format!("{} · {}", s.backend, s.base_url);
@@ -1454,11 +1981,29 @@ impl Wizard {
                                         "needs an API key to list its models",
                                     ));
                                 }
+                                LocalRow::Pending(port) => {
+                                    let candidate = found
+                                        .pending
+                                        .iter()
+                                        .chain(&found.presets)
+                                        .find(|p| p.port == port)
+                                        .expect("a pending port");
+                                    rows.push(self.row(
+                                        i,
+                                        "!",
+                                        &format!("{} · 127.0.0.1:{port}", candidate.label),
+                                        if found.presets.is_empty() {
+                                            "permission required"
+                                        } else {
+                                            "preset · unchecked"
+                                        },
+                                    ));
+                                }
                                 LocalRow::Other => rows.push(self.row(
                                     i,
                                     " ",
-                                    "A server at another address…",
-                                    "another port, or a machine on your network",
+                                    "Enter a server URL…",
+                                    "custom port or private server",
                                 )),
                                 LocalRow::Skip => rows.push(self.row(
                                     i,
@@ -1480,6 +2025,14 @@ impl Wizard {
                 ));
                 l.push(Line::default());
                 l.push(self.field());
+                if let Some(c) = self.configured() {
+                    l.push(Line::default());
+                    l.push(Line::styled(
+                        format!("Saved server  {} · Esc to select it", c.host_port),
+                        dim,
+                    ));
+                    l.push(Line::from("A different URL needs its own credential. Hostnames and IPs use separate grants."));
+                }
             }
             Step::AllowHost => {
                 let host = self
@@ -1497,18 +2050,26 @@ impl Wizard {
             }
             Step::Plaintext => {
                 l.push(Line::styled("Allow plain HTTP?", bold));
+                if let Some(info) = &self.url_info {
+                    l.push(Line::styled(
+                        info.host_port.clone(),
+                        Style::new().fg(Color::Yellow),
+                    ));
+                }
                 l.push(Line::default());
                 l.push(Line::from(
-                    "This server uses http://, so your sensitive files would cross the network unencrypted.",
+                    "This server uses http://, so API keys and sensitive files would cross the network unencrypted.",
                 ));
                 l.push(Line::from(
-                    "Prefer TLS, or an SSH tunnel to a port on this machine (ssh -N -L).",
+                    "Saving enables HTTP for allowlisted local servers. Prefer HTTPS or an SSH tunnel (ssh -N -L).",
                 ));
             }
             Step::KeyEnv => {
                 let url = &self.local_draft.base_url;
                 l.push(Line::styled(
-                    if self.key_rejected {
+                    if !self.key_rejected && self.needs_replacement() {
+                        format!("Replace the key for {url}")
+                    } else if self.key_rejected {
                         format!("{url} refused that key")
                     } else {
                         format!("{url} needs an API key")
@@ -1519,6 +2080,10 @@ impl Wizard {
                     (true, e) => {
                         format!("It answered {e}. Check the key the server was started with.")
                     }
+                    (false, "") if self.needs_replacement() => {
+                        "The saved key could not be verified for this URL. No key was sent."
+                            .to_owned()
+                    }
                     (false, "") => "It lists its models only with a key.".to_owned(),
                     (false, e) => format!("It answered {e} without one."),
                 };
@@ -1528,8 +2093,22 @@ impl Wizard {
                     ),
                     dim,
                 ));
+                if self.needs_replacement() {
+                    l.push(Line::from(
+                        "For oMLX, type $OMLX_API_KEY if it holds this server’s key.",
+                    ));
+                }
                 l.push(Line::styled(
                     "A pasted key is kept in Declass's credentials (owner-only), never in its configuration.",
+                    dim,
+                ));
+                l.push(Line::default());
+                l.push(self.field());
+            }
+            Step::CloudName => {
+                l.push(Line::styled("Which cloud model ID?", bold));
+                l.push(Line::styled(
+                    "Enter the exact ID from your plan. Availability is unverified.",
                     dim,
                 ));
                 l.push(Line::default());
@@ -1587,7 +2166,7 @@ impl Wizard {
                         ]));
                         l.push(Line::styled(
                             format!(
-                                "              receives your code and the task at {} ({how})",
+                                "              receives code and task at {} ({how})",
                                 p.map_or("", |p| p.host.as_str())
                             ),
                             dim,
@@ -1604,10 +2183,7 @@ impl Wizard {
                             Span::styled("Cloud model   ", bold),
                             Span::raw("none: every session is local-only"),
                         ]));
-                        l.push(Line::styled(
-                            "              (clearance.required = top; `declass setup` can choose a cloud model later)",
-                            dim,
-                        ));
+                        l.push(Line::styled("              clearance.required = top", dim));
                     }
                 }
                 l.push(Line::default());
@@ -1617,14 +2193,15 @@ impl Wizard {
                             Span::styled("Local model   ", bold),
                             Span::raw(format!("{} · {}", c.model, c.base_url)),
                         ]));
+                        let role = if self.plan.cloud.is_none() {
+                            "handles code and protected files"
+                        } else {
+                            "reads your sensitive files"
+                        };
                         l.push(Line::styled(
                             match &c.key {
-                                Some(k) => format!(
-                                    "              reads your sensitive files ({})",
-                                    key_origin(k)
-                                ),
-                                None => "              reads your sensitive files (no API key)"
-                                    .to_owned(),
+                                Some(k) => format!("              {role} ({})", key_origin(k)),
+                                None => format!("              {role} (no API key)"),
                             },
                             dim,
                         ));
@@ -1654,7 +2231,10 @@ impl Wizard {
                 }
                 l.push(Line::default());
                 if let Some(f) = found {
-                    l.push(Line::styled(format!("Saved to {}.", f.config_path), dim));
+                    l.push(Line::styled(
+                        format!("Save to {}", safe(&f.config_path)),
+                        dim,
+                    ));
                 }
                 l.push(Line::styled(
                     "Change these any time: F2 in a session, or `declass setup`.",
@@ -1690,25 +2270,29 @@ impl Wizard {
         let pointer = if selected { "›" } else { " " };
         let mark_style = if mark == "✓" {
             Style::new().fg(Color::Green)
+        } else if mark == "!" {
+            Style::new().fg(Color::Yellow)
         } else {
-            Style::new().fg(Color::DarkGray)
+            Style::new()
         };
         let label_style = if selected {
-            Style::new().add_modifier(Modifier::BOLD | Modifier::REVERSED)
+            Style::new()
+                .fg(Color::LightCyan)
+                .add_modifier(Modifier::BOLD | Modifier::REVERSED)
         } else {
             Style::new()
         };
         Line::from(vec![
             Span::styled(format!("{pointer} "), Style::new().fg(Color::Cyan)),
             Span::styled(format!("{mark} "), mark_style),
-            Span::styled(format!(" {label} "), label_style),
+            Span::styled(format!(" {} ", safe(label)), label_style),
             Span::styled(
                 if note.is_empty() {
                     String::new()
                 } else {
-                    format!("  {note}")
+                    format!("  {}", safe(note))
                 },
-                Style::new().fg(Color::DarkGray),
+                Style::new(),
             ),
         ])
     }
@@ -1804,6 +2388,9 @@ mod tests {
         long: Mutex<bool>,
         /// The scan also finds a server that needs a key (`local-key-1`).
         locked: Mutex<bool>,
+        listing_error: Mutex<Option<String>>,
+        grants: Mutex<Vec<(Option<String>, String)>>,
+        fail_grant: Mutex<bool>,
     }
 
     const LONG_LABEL: &str = "Anthropic (Messages API through a provider with a long name)";
@@ -1811,6 +2398,20 @@ mod tests {
     const LONG_LOCAL: &str = "remote-27b-instruct-q4-k-m-with-an-even-longer-name";
 
     impl SetupBackend for Fake {
+        fn grant_permission(
+            &self,
+            provider: Option<&str>,
+            destination: &str,
+        ) -> Result<Option<String>, String> {
+            if *self.fail_grant.lock().unwrap() {
+                return Err("config changed".into());
+            }
+            self.grants
+                .lock()
+                .unwrap()
+                .push((provider.map(str::to_owned), destination.into()));
+            Ok(None)
+        }
         fn scan(&self) -> Found {
             let provider = |name: &str, label: &str, key_env: &str, found: bool| CloudProvider {
                 name: name.into(),
@@ -1865,6 +2466,7 @@ mod tests {
                     .into_iter()
                     .collect(),
                 owner_requires_top: *self.top.lock().unwrap(),
+                ..Found::default()
             }
         }
         fn cloud_models(
@@ -1872,6 +2474,9 @@ mod tests {
             provider: &str,
             key: Option<&KeySource>,
         ) -> Result<Vec<String>, String> {
+            if let Some(error) = self.listing_error.lock().unwrap().take() {
+                return Err(error);
+            }
             match (provider, key) {
                 ("zai", Some(KeySource::Pasted(k))) if k.expose() != "zk-right" => {
                     Err("HTTP 401".into())
@@ -1889,7 +2494,11 @@ mod tests {
         fn check_url(&self, url: &str) -> Result<UrlInfo, String> {
             let loopback = url.contains("127.0.0.1");
             Ok(UrlInfo {
-                host_port: "192.0.2.7:8080".into(),
+                host_port: if loopback {
+                    "127.0.0.1:8080".into()
+                } else {
+                    "192.0.2.7:8080".into()
+                },
                 loopback,
                 plaintext: url.starts_with("http://"),
             })
@@ -1968,6 +2577,113 @@ mod tests {
         let mut w = Wizard::new(fake.clone());
         settle(&mut w);
         (w, fake)
+    }
+
+    #[test]
+    fn cloud_permission_requires_a_visible_unmanaged_review() {
+        for managed in [true, false] {
+            let (mut w, fake) = wizard();
+            w.found.as_mut().unwrap().network = Some(NetworkInfo {
+                managed,
+                missing_cloud: [("anthropic".into(), "api.anthropic.example:443".into())].into(),
+                ..Default::default()
+            });
+            press(&mut w, KeyCode::Enter);
+            key_only(&mut w, KeyCode::Enter);
+            assert_eq!(w.step, Step::Permission);
+            key_only(&mut w, KeyCode::Char('y'));
+            assert!(w.outcome.is_none());
+            assert!(screen(&w).contains("network.frontier.allow"));
+            press(&mut w, KeyCode::Esc);
+            assert_eq!(w.step, Step::Cloud);
+            press(&mut w, KeyCode::Enter);
+            press(&mut w, KeyCode::Char('y'));
+            assert!(w.outcome.is_none());
+            assert_eq!(
+                w.step,
+                if managed {
+                    Step::Permission
+                } else {
+                    Step::CloudModel
+                }
+            );
+            let grants = fake.grants.lock().unwrap();
+            if managed {
+                assert!(grants.is_empty());
+            } else {
+                assert_eq!(
+                    *grants,
+                    [(Some("anthropic".into()), "api.anthropic.example:443".into())]
+                );
+                assert!(screen(&w).contains("anthropic-big"));
+            }
+            assert!(fake.saved.lock().unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn transient_cloud_failure_recovers_without_a_keypress() {
+        let (mut w, fake) = wizard();
+        *fake.listing_error.lock().unwrap() = Some("timed out".into());
+        press(&mut w, KeyCode::Enter);
+        press(&mut w, KeyCode::Enter);
+        assert!(screen(&w).contains("anthropic-big"));
+        assert!(w.cloud_retry.is_none());
+    }
+
+    #[test]
+    fn cloud_retry_is_bounded_and_cancelled_on_back() {
+        for cancel in [false, true] {
+            let (mut w, fake) = wizard();
+            press(&mut w, KeyCode::Enter);
+            press(&mut w, KeyCode::Enter);
+            w.models = None;
+            w.listing = Some(Job::spawn(|| Err("HTTP 503".into())));
+            for _ in 0..500 {
+                w.tick();
+                if w.cloud_retry.is_some() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert!(screen(&w).contains("Retrying model list"));
+            *fake.listing_error.lock().unwrap() = Some("HTTP 502".into());
+            if cancel {
+                press(&mut w, KeyCode::Esc);
+                assert!(w.cloud_retry.is_none());
+                assert!(fake.listing_error.lock().unwrap().is_some());
+            } else {
+                w.cloud_retry = Some(Instant::now());
+                settle(&mut w);
+                assert!(screen(&w).contains("after 2 attempts"));
+                press(&mut w, KeyCode::Char('r'));
+                assert!(screen(&w).contains("anthropic-big"));
+            }
+        }
+    }
+
+    #[test]
+    fn retry_replaces_a_cloud_preset_and_can_recover_from_another_failure() {
+        let (mut w, fake) = wizard();
+        *fake.listing_error.lock().unwrap() = Some("HTTP 404".into());
+        press(&mut w, KeyCode::Enter);
+        press(&mut w, KeyCode::Enter);
+        let ui = screen(&w);
+        assert!(
+            ui.contains("HTTP 404") && ui.contains("unverified preset") && ui.contains("r refresh"),
+            "{ui}"
+        );
+        press(&mut w, KeyCode::Char('r'));
+        assert!(screen(&w).contains("anthropic-big"));
+        assert!(!screen(&w).contains("unverified preset"));
+        *fake.listing_error.lock().unwrap() = Some("HTTP 429".into());
+        press(&mut w, KeyCode::Char('R'));
+        assert!(!screen(&w).contains("anthropic-big"));
+        press(&mut w, KeyCode::Down);
+        press(&mut w, KeyCode::Enter);
+        typed(&mut w, "provider-model");
+        press(&mut w, KeyCode::Enter);
+        assert_eq!(w.plan.cloud.unwrap().model, "provider-model");
     }
 
     #[test]
@@ -2225,6 +2941,289 @@ mod tests {
     }
 
     #[test]
+    fn privacy_choices_fit_small_windows_and_stay_centered_in_large_ones() {
+        let (w, _) = wizard();
+        for (cols, height) in [(30, 11), (44, 14), (64, 18), (80, 24), (275, 78)] {
+            let view = sized(&w, cols, height);
+            for label in [
+                "DECLASS",
+                "Protected hybrid",
+                "Local only",
+                "Managed enterprise",
+                "Enter",
+                "q",
+            ] {
+                assert!(view.contains(label), "{cols}x{height}: {label} {view}");
+            }
+            if height == 78 {
+                let start = view.lines().position(|l| l.contains('╭')).unwrap();
+                let end = view.lines().position(|l| l.contains('╰')).unwrap();
+                assert!(start.abs_diff(77 - end) <= 1 && end - start <= 24);
+                assert!(view.contains("Ollama · qwen3:8b"));
+            }
+        }
+    }
+
+    #[test]
+    fn local_only_skips_cloud_even_after_rescan_and_back_preserves_the_choice() {
+        let (mut w, fake) = wizard();
+        press(&mut w, KeyCode::Down);
+        press(&mut w, KeyCode::Char('r'));
+        press(&mut w, KeyCode::Enter);
+        assert_eq!(w.step, Step::Local);
+        assert!(!screen(&w).contains("No local model"));
+        press(&mut w, KeyCode::Esc);
+        assert_eq!((w.step, w.cursor), (Step::Welcome, 1));
+        press(&mut w, KeyCode::Down);
+        press(&mut w, KeyCode::Enter);
+        assert!(screen(&w).contains("declass-enterprise policy check"));
+        assert!(fake.saved.lock().unwrap().is_none());
+        press(&mut w, KeyCode::Esc);
+        press(&mut w, KeyCode::Up);
+        for _ in 0..3 {
+            press(&mut w, KeyCode::Enter);
+        }
+        let plan = fake.saved.lock().unwrap().clone().unwrap();
+        assert!(plan.cloud.is_none());
+        assert_eq!(plan.local.unwrap().model, "qwen3:8b");
+    }
+
+    #[test]
+    fn legacy_key_recovery_keeps_host_consent_and_never_sends_the_saved_key() {
+        let (mut w, fake) = wizard();
+        let url = "http://192.0.2.7:8080/needs-key/v1";
+        w.found.as_mut().unwrap().network = Some(NetworkInfo {
+            destinations: vec!["192.0.2.7:8080".into()],
+            configured: Some(SavedLocal {
+                base_url: url.into(),
+                host_port: "192.0.2.7:8080".into(),
+                model: "omlx-coding".into(),
+                key: LocalKeyState::NeedsReplacement,
+            }),
+            ..Default::default()
+        });
+        press(&mut w, KeyCode::Down);
+        press(&mut w, KeyCode::Enter);
+        press(&mut w, KeyCode::Enter);
+        assert_eq!(w.step, Step::AllowHost);
+        press(&mut w, KeyCode::Char('y'));
+        assert_eq!(w.step, Step::Plaintext);
+        press(&mut w, KeyCode::Char('y'));
+        assert_eq!(w.step, Step::KeyEnv);
+        assert!(w.local_draft.key.is_none());
+        assert!(screen(&w).contains("No key was sent"));
+        typed(&mut w, "local-key-1");
+        assert!(!screen(&w).contains("local-key-1"));
+        press(&mut w, KeyCode::Enter);
+        assert!(screen(&w).contains("remote-27b"));
+        press(&mut w, KeyCode::Enter);
+        assert!(w.plan.local.as_ref().unwrap().plaintext);
+        assert!(fake.saved.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn saved_lan_endpoint_requires_a_visible_grant_then_separate_host_and_http_consent() {
+        let (mut w, fake) = wizard();
+        let destination = "192.0.2.7:8080";
+        let url = "http://192.0.2.7:8080/v1";
+        w.found.as_mut().unwrap().network = Some(NetworkInfo {
+            configured: Some(SavedLocal {
+                base_url: url.into(),
+                host_port: destination.into(),
+                model: "omlx-coding".into(),
+                key: LocalKeyState::Configured,
+            }),
+            ..NetworkInfo::default()
+        });
+        assert!(screen(&w).contains("Needs permission"));
+        press(&mut w, KeyCode::Down);
+        press(&mut w, KeyCode::Enter);
+        assert!(screen(&w).contains("Saved · omlx-coding"));
+        key_only(&mut w, KeyCode::Enter);
+        key_only(&mut w, KeyCode::Char('y'));
+        assert!(w.outcome().is_none());
+        assert!(sized(&w, 80, 24).contains("Plain HTTP exposes keys"));
+        press(&mut w, KeyCode::Enter);
+        assert!(w.outcome().is_none() && w.listing.is_none());
+        press(&mut w, KeyCode::Esc);
+        assert_eq!(w.cursor, 0);
+        w.found
+            .as_mut()
+            .unwrap()
+            .network
+            .as_mut()
+            .unwrap()
+            .destinations
+            .push(destination.into());
+        press(&mut w, KeyCode::Enter);
+        assert_eq!(w.local_draft.key, Some(KeySource::ConfiguredLocal));
+        press(&mut w, KeyCode::Enter);
+        assert_eq!(w.step, Step::AllowHost);
+        press(&mut w, KeyCode::Char('y'));
+        press(&mut w, KeyCode::Enter);
+        assert_eq!(w.step, Step::Plaintext);
+        press(&mut w, KeyCode::Esc);
+        assert!(fake.saved.lock().unwrap().is_none());
+        w.choose_url("http://alias:8080/v1".into());
+        assert_eq!(w.local_draft.key, None);
+    }
+
+    #[test]
+    fn grant_failure_and_retry_preserve_cloud_choice_and_require_host_review() {
+        let (mut w, fake) = wizard();
+        for _ in 0..3 {
+            press(&mut w, KeyCode::Enter);
+        }
+        let cloud = w.plan.cloud.clone().unwrap();
+        w.found.as_mut().unwrap().network = Some(NetworkInfo::default());
+        w.choose_url("http://192.0.2.7:8080/v1".into());
+        screen(&w);
+        *fake.fail_grant.lock().unwrap() = true;
+        press(&mut w, KeyCode::Char('y'));
+        assert_eq!(w.step, Step::Permission);
+        assert!(screen(&w).contains("config changed"));
+        *fake.fail_grant.lock().unwrap() = false;
+        press(&mut w, KeyCode::Char('y'));
+        assert_eq!(w.step, Step::AllowHost);
+        assert_eq!(w.plan.cloud, Some(cloud));
+        assert!(fake.saved.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn typed_remote_permission_never_changes_model_settings() {
+        for managed in [false, true] {
+            let (mut w, fake) = wizard();
+            w.found.as_mut().unwrap().network = Some(NetworkInfo {
+                managed,
+                ..NetworkInfo::default()
+            });
+            w.choose_url("http://192.0.2.7:8080/v1".into());
+            assert_eq!(w.step, Step::Permission);
+            sized(&w, 36, 12);
+            key_only(&mut w, KeyCode::Char('y'));
+            assert!(w.outcome().is_none());
+            screen(&w);
+            press(&mut w, KeyCode::Char('y'));
+            assert!(w.outcome.is_none());
+            assert_eq!(
+                w.step,
+                if managed {
+                    Step::Permission
+                } else {
+                    Step::AllowHost
+                }
+            );
+            assert_eq!(fake.grants.lock().unwrap().len(), usize::from(!managed));
+            assert!(fake.saved.lock().unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn typed_loopback_and_unverified_presets_use_a_separate_permission_review() {
+        let (mut w, _) = wizard();
+        let found = w.found.as_mut().unwrap();
+        found.servers.clear();
+        found.network = Some(NetworkInfo::default());
+        found.presets.push(Candidate {
+            label: "Ollama".to_owned(),
+            port: 11434,
+        });
+        let view = screen(&w);
+        assert!(!view.contains("Ollama"));
+        assert!(view.contains("No ports authorized"));
+        press(&mut w, KeyCode::Down);
+        press(&mut w, KeyCode::Enter);
+        assert!(screen(&w).contains("preset · unchecked"));
+        press(&mut w, KeyCode::Enter);
+        assert_eq!(w.step, Step::Permission);
+        assert_eq!(w.permission, "127.0.0.1:11434");
+        press(&mut w, KeyCode::Char('n'));
+        press(&mut w, KeyCode::End);
+        press(&mut w, KeyCode::Enter);
+        typed(&mut w, "http://127.0.0.1:8080/v1");
+        press(&mut w, KeyCode::Enter);
+        assert_eq!(w.step, Step::Permission);
+        assert_eq!(w.permission, "127.0.0.1:8080");
+        assert!(sized(&w, 29, 10).contains("Resize"));
+        key_only(&mut w, KeyCode::Char('y'));
+        assert!(w.outcome().is_none());
+    }
+
+    #[test]
+    fn page_navigation_uses_the_visible_model_count() {
+        let (mut w, _) = wizard();
+        w.found.as_mut().unwrap().servers[0].models =
+            (0..80).map(|i| format!("model-{i}")).collect();
+        press(&mut w, KeyCode::Down);
+        press(&mut w, KeyCode::Enter);
+        sized(&w, 64, 18);
+        let page = w.visible_rows.get();
+        assert!(page > 0 && page < 18);
+        key_only(&mut w, KeyCode::PageDown);
+        assert_eq!(w.cursor, page);
+        assert!(sized(&w, 64, 18).contains(&format!("model-{page}")));
+        key_only(&mut w, KeyCode::End);
+        assert!(sized(&w, 64, 18).contains("Enter a server URL"));
+        key_only(&mut w, KeyCode::Home);
+        assert_eq!(w.cursor, 0);
+    }
+
+    #[test]
+    fn required_local_mode_never_opens_cloud_choices() {
+        let (mut w, _) = wizard();
+        w.found.as_mut().unwrap().local_required = true;
+        press(&mut w, KeyCode::Enter);
+        assert_eq!((w.step, w.cursor), (Step::Welcome, 1));
+        press(&mut w, KeyCode::Enter);
+        assert_eq!(w.step, Step::Local);
+    }
+
+    #[test]
+    fn permission_requires_its_own_visible_review_and_y_and_cannot_override_management() {
+        for managed in [true, false] {
+            let (mut w, fake) = wizard();
+            let found = w.found.as_mut().unwrap();
+            found.servers.clear();
+            found.pending.push(Candidate {
+                label: "oMLX".into(),
+                port: 8123,
+            });
+            found.network = Some(NetworkInfo {
+                managed,
+                ..NetworkInfo::default()
+            });
+            assert!(screen(&w).contains("permission needed on port 8123"));
+            for key in [KeyCode::Down, KeyCode::Enter, KeyCode::Enter] {
+                press(&mut w, key);
+            }
+            assert_eq!(w.step, Step::Permission);
+            assert_eq!(w.permission, "127.0.0.1:8123");
+            assert!(screen(&w).contains("127.0.0.1:8123"));
+            press(&mut w, KeyCode::Enter);
+            assert!(w.outcome().is_none());
+            sized(&w, 44, 14);
+            key_only(&mut w, KeyCode::Char('y'));
+            assert!(w.outcome().is_none());
+            press(&mut w, KeyCode::Esc);
+            assert_eq!((w.step, w.cursor), (Step::Local, 0));
+            press(&mut w, KeyCode::Enter);
+            press(&mut w, KeyCode::Char('y'));
+            if managed {
+                assert!(w.outcome().is_none());
+                assert!(screen(&w).contains("administrator"));
+            } else {
+                assert!(w.outcome.is_none());
+                assert_eq!(w.step, Step::Local);
+                assert_eq!(
+                    *fake.grants.lock().unwrap(),
+                    [(None, "127.0.0.1:8123".into())]
+                );
+            }
+            assert!(fake.saved.lock().unwrap().is_none());
+        }
+    }
+
+    #[test]
     fn a_narrow_terminal_keeps_the_cursor_and_the_choices_in_view() {
         let (mut w, _) = wizard();
         press(&mut w, KeyCode::Enter);
@@ -2235,7 +3234,7 @@ mod tests {
         }
         let s = sized(&w, 44, 14);
         assert!(s.contains("No cloud model"), "{s}");
-        assert!(s.contains("↑ 3 more"), "{s}");
+        assert!(s.contains("↑ 2 more"), "{s}");
         // The local list's explanation is longer than the room: the choices
         // are shown, not the explanation.
         press(&mut w, KeyCode::Enter);
@@ -2325,6 +3324,8 @@ mod tests {
         *fake.top.lock().unwrap() = true;
         let mut w = Wizard::new(fake.clone());
         settle(&mut w);
+        assert_eq!(w.cursor, 1);
+        press(&mut w, KeyCode::Up);
         save_anthropic_and_ollama(&mut w);
         let review = screen(&w);
         assert!(
@@ -2359,6 +3360,7 @@ mod tests {
         *fake.long.lock().unwrap() = true;
         let mut w = Wizard::new(fake.clone());
         settle(&mut w);
+        press(&mut w, KeyCode::Up);
         // The long-named provider and model, then a remote server over plain
         // HTTP with a pasted key: the longest review there is.
         press(&mut w, KeyCode::Enter);

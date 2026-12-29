@@ -136,6 +136,8 @@ struct Sent {
 
 #[derive(Default)]
 pub(super) struct Privacy {
+    pub(super) preview: String,
+    pub(super) local_only: bool,
     events: VecDeque<Activity>,
     next: u64,
     selected: Option<u64>,
@@ -151,6 +153,16 @@ pub(super) struct Privacy {
 }
 
 impl Privacy {
+    /// Keep the preflight available after the real session is attached.
+    /// It describes configured policy, independently of subsequent audit events.
+    pub(super) fn start(&mut self) {
+        let report = std::mem::take(&mut self.preview);
+        *self = Self::default();
+        if !report.is_empty() {
+            self.note("", "Startup policy", report);
+        }
+    }
+
     fn push(&mut self, mut event: Activity) {
         self.next += 1;
         event.number = self.next;
@@ -281,6 +293,20 @@ impl Privacy {
                 }
                 Record::Event(r) if r.seq > self.audit_seq => {
                     let note = match &r.event {
+                        AuditEvent::Approval {
+                            tool,
+                            risk,
+                            approved,
+                            decided_by,
+                            ..
+                        } => Some((
+                            if *approved {
+                                "Approval granted"
+                            } else {
+                                "Approval denied"
+                            },
+                            format!("Tool: {tool}\nRisk: {risk}\nDecision by: {decided_by}"),
+                        )),
                         AuditEvent::EndpointTrust { role, host, trust } => Some((
                             "Model endpoint",
                             format!("Role: {role}\nHost: {host}\nTrust decision: {trust}"),
@@ -574,6 +600,13 @@ file; it is held as sensitive from now on."
             out.push(Line::default());
         };
         if e.notice {
+            if matches!(
+                e.tool.as_str(),
+                "Approval granted" | "Approval denied" | "Model endpoint" | "Startup policy"
+            ) {
+                add(&e.tool, e.result.clone().unwrap_or_default());
+                return out;
+            }
             let message = match e.tool.as_str() {
                 "Outbound request blocked" => {
                     "Declass stopped this request before it left the privacy boundary."
@@ -610,7 +643,9 @@ file; it is held as sensitive from now on."
         let sent = (!self.ambiguous.contains(id))
             .then(|| self.sent.get(id))
             .flatten();
-        let destination = if let Some(sent) = sent {
+        let destination = if self.local_only {
+            "Only the configured local endpoint can receive model requests in this session.".into()
+        } else if let Some(sent) = sent {
             format!(
                 "Declass allowed this text to go to {}. The audit record does not show whether the service received it.",
                 sent.model
@@ -621,7 +656,22 @@ file; it is held as sensitive from now on."
         } else {
             "No matching cloud send is recorded for this result yet.".into()
         };
-        add("Cloud sharing", destination);
+        add(
+            if self.local_only {
+                "Local inference"
+            } else {
+                "Cloud sharing"
+            },
+            destination,
+        );
+        if e.interrupted
+            || e.result.is_none()
+            || e.result.as_deref().is_some_and(|r| r.starts_with("error:"))
+        {
+            add("Requested action", plain_title(e).to_owned());
+            add("Status", e.outcome().to_owned());
+            return out;
+        }
 
         let source = source_name(e, run_dir);
         let action = match e.tool.as_str() {
@@ -657,6 +707,9 @@ file; it is held as sensitive from now on."
 
         let handling = match e.class {
             Some(ViewClass::Tokenized) => "Sensitive values were replaced with placeholders.",
+            Some(ViewClass::HandleSummary) if self.local_only => {
+                "The original content stayed local. A filtered summary and reference were prepared."
+            }
             Some(ViewClass::HandleSummary) => {
                 "The original content stayed local. The cloud model could receive a filtered summary and reference."
             }
@@ -706,7 +759,46 @@ file; it is held as sensitive from now on."
     pub(super) fn draw(&mut self, f: &mut Frame<'_>, area: Rect, run_dir: Option<&Path>) {
         let visible: Vec<_> = self.events.iter().rev().filter(|e| e.visible()).collect();
         if visible.is_empty() {
-            f.render_widget(Paragraph::new("Privacy activity\n\nDeclass's file reads, local checks and cloud sharing will appear here. Ctrl-O opens the full record for a selected action.").wrap(Wrap { trim: false }), area);
+            let [title, body, footer] = Layout::vertical([
+                Constraint::Length(2),
+                Constraint::Min(1),
+                Constraint::Length(1),
+            ])
+            .areas(area);
+            if self.preview.is_empty() {
+                f.render_widget(Paragraph::new("Privacy activity\n\nFile reads, local checks and sharing will appear here. Ctrl-O opens a selected record.").wrap(Wrap { trim: false }), area);
+            } else {
+                f.render_widget(
+                    Line::styled("Privacy · startup policy", palette::accent()),
+                    title,
+                );
+                let rows: Vec<_> = self
+                    .preview
+                    .lines()
+                    .skip(1)
+                    .flat_map(|line| {
+                        let style =
+                            if line.starts_with("Exception:") || line.starts_with("Attention:") {
+                                Style::new().fg(palette::WARN)
+                            } else {
+                                Style::new()
+                            };
+                        super::ansi::wrap(
+                            &Line::styled(line.to_owned(), style),
+                            body.width as usize,
+                        )
+                    })
+                    .collect();
+                self.max_scroll = rows.len().saturating_sub(body.height as usize);
+                self.scroll = self.scroll.min(self.max_scroll);
+                let hint = if self.max_scroll > 0 {
+                    "Ctrl-PgUp/Dn scroll · /privacy"
+                } else {
+                    "/privacy  Inspect file rules"
+                };
+                f.render_widget(Paragraph::new(rows[self.scroll..].to_vec()), body);
+                f.render_widget(Line::styled(hint, palette::accent()), footer);
+            }
             return;
         }
         let index = self
@@ -764,7 +856,7 @@ file; it is held as sensitive from now on."
                     .as_ref()
                     .is_some_and(|id| self.sent.contains_key(id));
             rows.push(Line::styled(
-                format!("  {}", plain_status(event, matched)),
+                format!("  {}", plain_status(event, matched && !self.local_only)),
                 palette::muted(),
             ));
         }
@@ -840,6 +932,10 @@ fn plain_status(event: &Activity, matched_cloud_record: bool) -> &str {
             "Outbound content withheld" => "Content removed before sending",
             "Command used sensitive data" => "Command output kept local",
             "File access denied" => "Access blocked",
+            "Approval denied" => "Action refused before execution",
+            "Approval granted" => "Permission recorded for this action",
+            "Model endpoint" => "Destination and trust decision",
+            "Startup policy" => "Offline configuration preview",
             name if name.starts_with("Request ") => "Sensitive text filtered",
             _ => "Privacy decision recorded",
         };

@@ -20,6 +20,9 @@ tokio.workspace = true
 url = "2"
 ipnet = "2"
 
+[dev-dependencies]
+tempfile = "3"
+
 [features]
 # Only for standalone transport fixtures without a CLI or owner config.
 test-support = []
