@@ -6,11 +6,35 @@
 use crate::app::{App, Mode, Tab};
 use declass_config::{Origin, Proposal, Target};
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Flex, Layout, Rect};
+use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph, Tabs, Wrap};
 use toml::Value;
+use unicode_width::UnicodeWidthStr;
+
+/// Truncate a single terminal field by display columns, keeping grapheme clusters intact.
+pub(crate) fn fit(text: &str, width: usize) -> String {
+    use unicode_segmentation::UnicodeSegmentation;
+    if width == 0 {
+        return String::new();
+    }
+    let text = crate::term::safe(text).replace('\n', " ");
+    if text.width() <= width {
+        return text;
+    }
+    let mut out = String::new();
+    let mut used = 0;
+    for cluster in text.graphemes(true) {
+        used += cluster.width();
+        if used >= width {
+            break;
+        }
+        out.push_str(cluster);
+    }
+    out.push('…');
+    out
+}
 
 /// The frame of every settings screen's panel: rounded, muted (a panel that
 /// shows focus or a warning sets its own border colour after it).
@@ -18,6 +42,7 @@ pub(crate) fn frame() -> Block<'static> {
     Block::bordered()
         .border_type(ratatui::widgets::BorderType::Rounded)
         .border_style(Style::new().fg(Color::DarkGray))
+        .title_style(Style::new().fg(Color::LightCyan))
 }
 
 pub(crate) fn origin_name(origin: Option<Origin>) -> &'static str {
@@ -62,31 +87,42 @@ pub(crate) fn draw_in(f: &mut Frame, app: &mut App, area: Rect) {
             app.paths.owner.display()
         ),
         Target::Project => format!(
-            " edits go to: project config ({}; tighten only) ",
+            " edits go to: project config (tighten only) {} ",
             app.paths.project.display()
         ),
     };
-    f.render_widget(
-        Tabs::new(
-            Tab::ALL
-                .iter()
-                .enumerate()
-                .map(|(i, t)| format!("{} {}", i + 1, t.title())),
+    let compact = area.width < 80;
+    let labels = Tab::ALL.iter().enumerate().map(|(i, t)| {
+        let name = match (compact, t) {
+            (true, Tab::Sensitivity) => "Sensitive",
+            (true, Tab::Ip) => "IP",
+            _ => t.title(),
+        };
+        format!("{} {name}", i + 1)
+    });
+    let tabs = Tabs::new(labels)
+        .padding(
+            if compact { "" } else { " " },
+            if compact { "" } else { " " },
         )
         .select(app.tab.index())
         .highlight_style(
             Style::new()
-                .fg(Color::Black)
-                .bg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
+                .fg(Color::LightCyan)
+                .add_modifier(Modifier::BOLD | Modifier::REVERSED),
         )
         .block(
-            crate::ui::frame()
-                .title(" declass settings · Esc back to the conversation ")
-                .title_bottom(target),
-        ),
-        bar,
-    );
+            frame()
+                .title(Span::styled(
+                    " ◆ DECLASS  /  Settings ",
+                    Style::new()
+                        .fg(Color::LightCyan)
+                        .add_modifier(Modifier::BOLD),
+                ))
+                .title(Line::raw(" Esc back ").right_aligned())
+                .title_bottom(fit(&target, area.width.saturating_sub(2) as usize)),
+        );
+    f.render_widget(tabs, bar);
     match app.tab {
         Tab::Ip => crate::ip::draw(f, app, body),
         Tab::Audit => crate::audit::draw(f, &mut app.audit, body),
@@ -95,34 +131,55 @@ pub(crate) fn draw_in(f: &mut Frame, app: &mut App, area: Rect) {
     }
     draw_keys(f, app, keys);
     match &app.mode {
-        Mode::Confirm(p) => draw_confirm(f, app, p, area),
-        Mode::ConfirmPurge(plan) => crate::data::draw_confirm(f, plan),
+        Mode::Confirm(p) => {
+            app.confirm_max = draw_confirm(
+                f,
+                app,
+                confirmation(app, p),
+                area,
+                "confirm loosening",
+                "apply",
+            );
+            app.confirm_scroll = app.confirm_scroll.min(app.confirm_max);
+        }
+        Mode::ConfirmPurge(plan) => {
+            app.confirm_max = draw_confirm(
+                f,
+                app,
+                crate::data::confirmation(plan),
+                area,
+                "confirm purge",
+                "delete",
+            );
+            app.confirm_scroll = app.confirm_scroll.min(app.confirm_max);
+        }
         _ => {}
     }
 }
 
 fn key_help(app: &App) -> &'static str {
     match (&app.mode, app.tab) {
+        (Mode::Filter, _) => "↑↓ select · Enter keep results · Esc clear",
         (Mode::Edit { .. }, _) => "Enter apply · Esc cancel",
         (Mode::Confirm(_), _) => "y apply this loosening change · n or Esc cancel",
         (Mode::Tester, _) => "type a workspace path · Enter or Esc done",
         (Mode::Sample, _) => "type sample text · Enter or Esc done",
         (Mode::ConfirmPurge(_), _) => "y delete · n or Esc cancel",
         (_, Tab::Models) => {
-            "Enter edit · d doctor · o online checks · l detect local · [ ] u use · c cache probe · p owner/project · Esc back"
+            "/ filter · Enter edit · d doctor · J/K scroll · o send probes · l detect · [ ] pick · u use · c cache · p target"
         }
         (_, Tab::Sensitivity) => {
-            "Enter edit · a add entry · t test a path · s test text · p owner/project · Tab screens · Esc back"
+            "/ filter · Enter edit · a add entry · t test a path · s test text · p owner/project · Tab screens · Esc back"
         }
         (_, Tab::Data) => {
-            "Enter edit · x purge old runs · X purge all runs · p owner/project · Tab screens · Esc back"
+            "/ filter · Enter edit · x purge old runs · X purge all runs · p owner/project · Tab screens · Esc back"
         }
         (_, Tab::Ip) => {
             "Enter open/close · i interface-only · s sealed · u unmark · p owner/project · Esc back"
         }
         (_, Tab::Audit) => "↑↓ select · Enter records · Esc runs · v verify · r reload · Esc back",
         (_, Tab::Runs) => "[ ] run · ↑↓ scroll/file · ←→ panel · J/K diff · f follow · Esc back",
-        _ => "Enter edit · a add entry · p owner/project · Tab screens · Esc back",
+        _ => "/ filter · Enter edit · a add entry · p owner/project · Tab screens · Esc back",
     }
 }
 
@@ -143,13 +200,41 @@ fn draw_keys(f: &mut Frame, app: &App, area: Rect) {
         };
         return draw_prompt(f, area, what, key, buffer, &hint);
     }
-    f.render_widget(
-        Paragraph::new(vec![
-            Line::styled(app.status.clone(), Style::new().fg(Color::Cyan)),
-            Line::styled(key_help(app), Style::new().fg(Color::DarkGray)),
-        ]),
-        area,
-    );
+    let width = area.width as usize;
+    let status = if matches!(app.mode, Mode::Filter) {
+        format!(" / {}▏", app.filter)
+    } else if app.status.is_empty() && app.tab.is_settings() {
+        " ↑↓ select · ←→ scroll setting · most changes apply next session".to_owned()
+    } else {
+        format!(" {}", app.status)
+    };
+    let message = if matches!(app.mode, Mode::Filter) {
+        tail(&status, width)
+    } else {
+        fit(&status, width)
+    };
+    let rows = vec![
+        Line::styled(message, Style::new().fg(Color::LightCyan)),
+        Line::raw(format!(" {}", key_help(app))),
+    ];
+    f.render_widget(Paragraph::new(rows).wrap(Wrap { trim: false }), area);
+}
+
+fn tail(text: &str, width: usize) -> String {
+    use unicode_segmentation::UnicodeSegmentation;
+    if text.width() <= width {
+        return text.to_owned();
+    }
+    let mut used = 1;
+    let mut at = text.len();
+    for (pos, g) in text.grapheme_indices(true).rev() {
+        used += g.width();
+        if used > width {
+            break;
+        }
+        at = pos;
+    }
+    format!("…{}", &text[at..])
 }
 
 fn draw_prompt(f: &mut Frame, area: Rect, what: &str, key: &str, buffer: &str, hint: &str) {
@@ -158,20 +243,16 @@ fn draw_prompt(f: &mut Frame, area: Rect, what: &str, key: &str, buffer: &str, h
     } else {
         format!("  ({hint})")
     };
+    let prefix = format!("{what} {key}: ");
+    let room = (area.width as usize).saturating_sub(prefix.width() + 1);
     f.render_widget(
         Paragraph::new(vec![
             Line::from(vec![
-                Span::styled(
-                    format!("{what} {key}: "),
-                    Style::new().add_modifier(Modifier::BOLD),
-                ),
-                Span::raw(buffer.to_owned()),
-                Span::styled("_", Style::new().add_modifier(Modifier::SLOW_BLINK)),
+                Span::styled(prefix, Style::new().add_modifier(Modifier::BOLD)),
+                Span::raw(tail(&crate::term::safe(buffer), room)),
+                Span::styled("_", Style::new().fg(Color::LightCyan)),
             ]),
-            Line::styled(
-                format!("Enter apply · Esc cancel{hint}"),
-                Style::new().fg(Color::DarkGray),
-            ),
+            Line::styled(format!("Enter apply · Esc cancel{hint}"), Style::new()),
         ]),
         area,
     );
@@ -194,13 +275,7 @@ pub(crate) fn diff(old: &Value, new: &Value) -> Vec<(char, String)> {
     }
 }
 
-fn draw_confirm(f: &mut Frame, app: &App, p: &Proposal, within: Rect) {
-    let [area] = Layout::horizontal([Constraint::Percentage(80)])
-        .flex(Flex::Center)
-        .areas(within);
-    let [area] = Layout::vertical([Constraint::Length(16)])
-        .flex(Flex::Center)
-        .areas(area);
+fn confirmation(app: &App, p: &Proposal) -> Vec<Line<'static>> {
     let mut lines = vec![
         Line::styled(
             "This change loosens privacy.",
@@ -231,19 +306,46 @@ fn draw_confirm(f: &mut Frame, app: &App, p: &Proposal, within: Rect) {
             "recorded in: {}",
             app.paths.config_audit().display()
         )),
-        Line::from(""),
-        Line::styled(
-            "y apply    n cancel",
-            Style::new().add_modifier(Modifier::BOLD),
-        ),
     ]);
-    f.render_widget(Clear, area);
-    f.render_widget(
-        Paragraph::new(lines).wrap(Wrap { trim: false }).block(
-            crate::ui::frame()
-                .title(" confirm loosening ")
-                .border_style(Style::new().fg(Color::Red)),
-        ),
-        area,
+    lines
+}
+
+fn draw_confirm(
+    f: &mut Frame,
+    app: &App,
+    lines: Vec<Line<'static>>,
+    within: Rect,
+    title: &str,
+    action: &str,
+) -> usize {
+    let area = within.centered(
+        Constraint::Length(within.width.saturating_sub(4).min(100)),
+        Constraint::Length(within.height.saturating_sub(2).min(32)),
     );
+    f.render_widget(Clear, area);
+    let w = area.width.saturating_sub(4) as usize;
+    let rows: Vec<_> = lines
+        .into_iter()
+        .flat_map(|l| crate::workspace::ansi::wrap_widths(&l, w, w))
+        .collect();
+    let height = area.height.saturating_sub(2) as usize;
+    let max = rows.len().saturating_sub(height);
+    let pos = app.confirm_scroll.min(max);
+    let hint = if max > 0 {
+        format!(
+            " ↑↓ scroll {}/{}   y {action}    n cancel ",
+            pos + 1,
+            max + 1
+        )
+    } else {
+        format!(" y {action}    n cancel ")
+    };
+    let block = frame()
+        .padding(ratatui::widgets::Padding::horizontal(1))
+        .title(format!(" {title} "))
+        .title_style(Style::new().fg(Color::LightRed))
+        .title_bottom(hint)
+        .border_style(Style::new().fg(Color::LightRed));
+    f.render_widget(Paragraph::new(rows[pos..].to_vec()).block(block), area);
+    max
 }

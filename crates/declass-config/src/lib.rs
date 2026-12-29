@@ -2276,6 +2276,27 @@ impl Config {
         })
     }
 
+    /// Refresh just the owner allowlists for interactive discovery. Preserve
+    /// the optimistic concurrency check for all other settings and credentials.
+    pub fn refresh_network_lists(&mut self) -> Result<(), ConfigError> {
+        if self.policy.is_some() {
+            return Ok(());
+        }
+        let mut fresh = Self::load(&self.owner_path, None)?;
+        for channel in declass_network::Channel::ALL {
+            let key = channel.key();
+            if let Some(entry) = fresh.values.remove(key) {
+                self.values.insert(key.into(), entry);
+            }
+            if let Some(raw) = fresh.owner_entries.remove(key) {
+                self.owner_entries.insert(key.into(), raw);
+            } else {
+                self.owner_entries.remove(key);
+            }
+        }
+        Ok(())
+    }
+
     fn check_owner_snapshot(&self) -> Result<(), ConfigError> {
         if read_file(&self.owner_path)?
             .into_iter()

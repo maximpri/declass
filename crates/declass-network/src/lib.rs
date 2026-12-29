@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Outbound policy shared by model clients, checked HTTP and the command
 //! proxy. The CLI seals the process before dispatch. All tasks (including
-//! retries and background workers) see one immutable owner policy.
+//! retries and background workers) share a pinned policy source. Unmanaged owner lists are read at decision time.
 mod dns;
 pub mod guard;
 pub use dns::Resolver;
@@ -99,7 +99,7 @@ fn literal_ok(ip: std::net::IpAddr) -> bool {
         && guard::refusal(ip, &guard::Allowlist::default(), true).is_none()
 }
 
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Policy {
     grants: BTreeMap<Channel, BTreeSet<String>>,
     state: PathBuf,
@@ -142,10 +142,6 @@ impl Policy {
     fn decide(&self, channel: Channel, host: &str, port: u16, stage: &str) -> Result<(), String> {
         let failure =
             |_| "outbound request refused: cannot write the network audit log".to_string();
-        private::ensure_private_dir(&self.state).map_err(failure)?;
-        let lock = private::open_lock(&self.state.join("network-audit.lock")).map_err(failure)?;
-        lock.lock()
-            .map_err(|_| "cannot lock the network audit log")?;
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
         let active = self.validity.is_none_or(|(start, end)| {
             now.as_ref()
@@ -170,8 +166,17 @@ impl Policy {
             "pid": std::process::id(), "channel": channel.key(), "stage": stage,
             "destination": destination, "port": port, "allowed": allowed,
         });
-        private::append_line(&self.state.join("network-audit.jsonl"), &line.to_string())
-            .map_err(failure)?;
+        if let Some(receipt) = MANDATORY.get() {
+            receipt(channel, allowed)?;
+        } else {
+            private::ensure_private_dir(&self.state).map_err(failure)?;
+            let lock =
+                private::open_lock(&self.state.join("network-audit.lock")).map_err(failure)?;
+            lock.lock()
+                .map_err(|_| "cannot lock the network audit log")?;
+            private::append_line(&self.state.join("network-audit.jsonl"), &line.to_string())
+                .map_err(failure)?;
+        }
         if !active {
             return Err("outbound request refused: policy expired or not yet valid".into());
         }
@@ -189,7 +194,49 @@ impl Policy {
 // configuration. A production build starts sealed. main_with additionally
 // seals the CLI even when Cargo unifies the dev dependencies during tests.
 static REQUIRED: AtomicBool = AtomicBool::new(!cfg!(feature = "test-support"));
-static POLICY: OnceLock<Policy> = OnceLock::new();
+struct Active {
+    initial: Policy,
+    owner: Option<Owner>,
+}
+
+struct Owner {
+    path: PathBuf,
+    read: Box<dyn Fn() -> Result<Policy, String> + Send + Sync>,
+}
+
+impl Active {
+    fn decide(&self, channel: Channel, host: &str, port: u16, stage: &str) -> Result<(), String> {
+        let Some(owner) = &self.owner else {
+            return self.initial.decide(channel, host, port, stage);
+        };
+        match (owner.read)() {
+            Ok(policy) if policy.state == self.initial.state && policy.policy_sha256.is_none() => {
+                policy.decide(channel, host, port, stage)
+            }
+            _ => {
+                // Record a denial even when the new snapshot cannot be validated.
+                let deny = Policy::new(self.initial.state.clone());
+                let _ = deny.decide(channel, host, port, stage);
+                Err("outbound request refused: cannot validate owner network policy".into())
+            }
+        }
+    }
+}
+
+static POLICY: OnceLock<Active> = OnceLock::new();
+type Receipt = Box<dyn Fn(Channel, bool) -> Result<(), String> + Send + Sync>;
+static MANDATORY: OnceLock<Receipt> = OnceLock::new();
+
+/// Install once before policy activation. No untrusted destination strings
+/// cross this boundary, including when a request is denied.
+pub fn require_receipts(receipt: Receipt) -> Result<(), String> {
+    if POLICY.get().is_some() {
+        return Err("network policy already active".into());
+    }
+    MANDATORY
+        .set(receipt)
+        .map_err(|_| "mandatory network audit already active".into())
+}
 
 /// Called by main_with before creating the runtime. Standalone library
 /// consumers supply their own policy via install; the CLI never runs unsealed.
@@ -198,10 +245,37 @@ pub fn require_policy() {
 }
 
 pub fn install(policy: Policy) -> Result<(), String> {
-    if let Err(other) = POLICY.set(policy)
-        && POLICY.get() != Some(&other)
-    {
+    let active = POLICY.get_or_init(|| Active {
+        initial: policy.clone(),
+        owner: None,
+    });
+    if active.owner.is_some() || active.initial != policy {
         return Err("network policy changed during this process; restart Declass".into());
+    }
+    Ok(())
+}
+
+/// Pin one unmanaged owner source. Repeated config loads can never replace
+/// the reader, change audit roots or downgrade a signed or receipt-bound policy.
+pub fn install_owner(
+    initial: Policy,
+    path: PathBuf,
+    read: impl Fn() -> Result<Policy, String> + Send + Sync + 'static,
+) -> Result<(), String> {
+    if initial.policy_sha256.is_some() || MANDATORY.get().is_some() {
+        return Err("managed network policy cannot use owner reload".into());
+    }
+    let active = POLICY.get_or_init(|| Active {
+        initial: initial.clone(),
+        owner: Some(Owner {
+            path: path.clone(),
+            read: Box::new(read),
+        }),
+    });
+    if active.initial.state != initial.state
+        || active.owner.as_ref().map(|o| &o.path) != Some(&path)
+    {
+        return Err("network policy source changed; restart Declass".into());
     }
     Ok(())
 }

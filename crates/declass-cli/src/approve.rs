@@ -144,10 +144,11 @@ config: declass config set oversight.approve '\"off\"' --confirm",
 /// refused like a run (fail closed).
 pub fn session_oversight(
     cfg: &Config,
+    announce: bool,
     ask: impl FnOnce(ApproveMode) -> Arc<dyn Approver>,
 ) -> Result<Oversight> {
     session_oversight_at(cfg, std::io::stdin().is_terminal(), ask).inspect(|o| {
-        if o.mode != ApproveMode::Off {
+        if announce && o.mode != ApproveMode::Off {
             eprintln!(
                 "operator approval on ({}): risky actions wait for y/N here",
                 o.mode.as_str()

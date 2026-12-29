@@ -126,6 +126,7 @@ impl Tab {
 
 pub(crate) enum Mode {
     Normal,
+    Filter,
     /// Typing a value for `key`; with `append`, one entry to add to a list.
     Edit {
         key: &'static str,
@@ -150,6 +151,12 @@ pub struct App {
     pub(crate) target: Target,
     pub(crate) mode: Mode,
     pub(crate) status: String,
+    pub(crate) filter: String,
+    pub(crate) confirm_scroll: usize,
+    pub(crate) confirm_max: usize,
+    pub(crate) detail_key: Option<&'static str>,
+    pub(crate) detail_scroll: usize,
+    pub(crate) detail_max: usize,
     /// Selected row of each settings screen.
     pub(crate) rows: [usize; 7],
     services: Services,
@@ -179,6 +186,12 @@ impl App {
             target: Target::Owner,
             mode: Mode::Normal,
             status: String::new(),
+            filter: String::new(),
+            confirm_scroll: 0,
+            confirm_max: 0,
+            detail_key: None,
+            detail_scroll: 0,
+            detail_max: 0,
             rows: [0; 7],
             services,
             doctor: None,
@@ -210,6 +223,10 @@ impl App {
     }
 
     pub(crate) fn enter_tab(&mut self, tab: Tab) {
+        self.clear_filter();
+        if self.tab != tab {
+            self.status.clear();
+        }
         self.tab = tab;
         let ws = self.paths.workspace.clone();
         match tab {
@@ -247,6 +264,7 @@ impl App {
 
     fn run_doctor(&mut self, online: bool) {
         self.models.panel = Panel::Doctor;
+        self.models.doctor_scroll = 0;
         let checks = (self.services.doctor)(online);
         self.status = format!(
             "doctor ({}): {} check(s)",
@@ -279,10 +297,36 @@ impl App {
         }
     }
 
+    pub(crate) fn visible_settings(&self) -> Vec<&'static Setting> {
+        let mut keys = settings::keys(self.tab);
+        let query = self.filter.trim().to_lowercase();
+        if !query.is_empty() {
+            // Let the noun used throughout the interface find the corresponding verb.
+            let name = match query.as_str() {
+                "approval" | "approvals" => "approve",
+                _ => query.as_str(),
+            };
+            keys.retain(|s| s.key.contains(name) || s.help.to_lowercase().contains(&query));
+            keys.sort_by_key(|s| !s.key.contains(name));
+        }
+        keys
+    }
+
     pub(crate) fn selected_setting(&self) -> Option<&'static Setting> {
-        settings::keys(self.tab)
+        self.visible_settings()
             .get(self.rows[self.tab.index()])
             .copied()
+    }
+
+    fn clear_filter(&mut self) {
+        if !self.filter.is_empty() {
+            let key = self.selected_setting().map(|s| s.key);
+            self.filter.clear();
+            self.rows[self.tab.index()] = settings::keys(self.tab)
+                .iter()
+                .position(|s| Some(s.key) == key)
+                .unwrap_or(0);
+        }
     }
 
     /// Bracketed paste inserts text only in an open input. It cannot submit a
@@ -290,6 +334,7 @@ impl App {
     pub fn paste(&mut self, text: &str) {
         const MAX_FIELD_BYTES: usize = 64 * 1024;
         let (buffer, multiline) = match &mut self.mode {
+            Mode::Filter => (&mut self.filter, false),
             Mode::Edit { buffer, .. } => (buffer, false),
             Mode::Tester => (&mut self.tester, false),
             Mode::Sample => (&mut self.sample, true),
@@ -310,6 +355,9 @@ impl App {
             return;
         }
         buffer.push_str(&clean);
+        if matches!(self.mode, Mode::Filter) {
+            self.rows[self.tab.index()] = 0;
+        }
     }
 
     pub fn key(&mut self, code: KeyCode, mods: KeyModifiers) {
@@ -318,8 +366,33 @@ impl App {
             return;
         }
         self.poll_jobs();
+        if !matches!(self.mode, Mode::Confirm(_) | Mode::ConfirmPurge(_)) {
+            self.confirm_scroll = 0;
+            self.confirm_max = 0;
+        }
         match std::mem::replace(&mut self.mode, Mode::Normal) {
             Mode::Normal => self.normal_key(code),
+            Mode::Filter => {
+                match code {
+                    KeyCode::Esc => {
+                        self.clear_filter();
+                        return;
+                    }
+                    KeyCode::Enter => return,
+                    KeyCode::Up => self.move_by(-1),
+                    KeyCode::Down => self.move_by(1),
+                    KeyCode::Char(c) if !c.is_control() => {
+                        self.filter.push(c);
+                        self.rows[self.tab.index()] = 0;
+                    }
+                    KeyCode::Backspace => {
+                        self.filter.pop();
+                        self.rows[self.tab.index()] = 0;
+                    }
+                    _ => {}
+                }
+                self.mode = Mode::Filter;
+            }
             Mode::Edit {
                 key,
                 mut buffer,
@@ -354,7 +427,10 @@ impl App {
                     self.queued.clear();
                     self.status = format!("not applied: {} unchanged", p.key);
                 }
-                _ => self.mode = Mode::Confirm(p),
+                _ => {
+                    self.scroll_confirm(code);
+                    self.mode = Mode::Confirm(p);
+                }
             },
             Mode::ConfirmPurge(plan) => match code {
                 KeyCode::Char('y') | KeyCode::Char('Y') => {
@@ -364,7 +440,10 @@ impl App {
                 KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
                     self.status = "purge cancelled; nothing deleted".into();
                 }
-                _ => self.mode = Mode::ConfirmPurge(plan),
+                _ => {
+                    self.scroll_confirm(code);
+                    self.mode = Mode::ConfirmPurge(plan);
+                }
             },
             Mode::Sample => match code {
                 KeyCode::Esc | KeyCode::Enter => {}
@@ -393,9 +472,36 @@ impl App {
         }
     }
 
+    fn scroll_confirm(&mut self, code: KeyCode) {
+        let delta = match code {
+            KeyCode::Up => -1,
+            KeyCode::Down => 1,
+            KeyCode::PageUp => -8,
+            KeyCode::PageDown => 8,
+            KeyCode::Home => isize::MIN,
+            KeyCode::End => isize::MAX,
+            _ => 0,
+        };
+        self.confirm_scroll = self
+            .confirm_scroll
+            .saturating_add_signed(delta)
+            .min(self.confirm_max);
+    }
+
     fn normal_key(&mut self, code: KeyCode) {
         let i = self.tab.index();
         match code {
+            KeyCode::Char('/') if self.tab.is_settings() => self.mode = Mode::Filter,
+            KeyCode::Esc if !self.filter.is_empty() => self.clear_filter(),
+            KeyCode::Left | KeyCode::Right if self.tab.is_settings() => {
+                let delta = if code == KeyCode::Right { 1 } else { -1 };
+                self.detail_scroll = self
+                    .detail_scroll
+                    .saturating_add_signed(delta)
+                    .min(self.detail_max);
+            }
+            KeyCode::Home if self.tab.is_settings() => self.move_by(isize::MIN),
+            KeyCode::End if self.tab.is_settings() => self.move_by(isize::MAX),
             KeyCode::Char('q') => self.quit = true,
             KeyCode::Tab => self.enter_tab(Tab::ALL[(i + 1) % Tab::ALL.len()]),
             KeyCode::BackTab => self.enter_tab(Tab::ALL[(i + Tab::ALL.len() - 1) % Tab::ALL.len()]),
@@ -429,7 +535,7 @@ impl App {
             Tab::Runs => self.runs.move_by(d),
             tab => {
                 let i = tab.index();
-                self.rows[i] = step(self.rows[i], settings::keys(tab).len());
+                self.rows[i] = step(self.rows[i], self.visible_settings().len());
             }
         }
     }
@@ -447,6 +553,14 @@ impl App {
                 }
                 _ => self.status = "a adds an entry to a list setting".into(),
             },
+            (Tab::Models, KeyCode::Char('J' | 'K')) if self.models.panel == Panel::Doctor => {
+                let by = if code == KeyCode::Char('J') { 1 } else { -1 };
+                self.models.doctor_scroll = self
+                    .models
+                    .doctor_scroll
+                    .saturating_add_signed(by)
+                    .min(self.models.doctor_max);
+            }
             (Tab::Models, KeyCode::Char('d')) => self.run_doctor(false),
             (Tab::Models, KeyCode::Char('o')) => self.run_doctor(true),
             (Tab::Models, KeyCode::Char('l')) => self.detect(),
@@ -640,7 +754,11 @@ impl App {
                 self.status = format!("{} unchanged", p.key);
                 self.next_queued();
             }
-            Ok(p) if p.weakens.is_some() => self.mode = Mode::Confirm(p),
+            Ok(p) if p.weakens.is_some() => {
+                self.confirm_scroll = 0;
+                self.confirm_max = 0;
+                self.mode = Mode::Confirm(p);
+            }
             Ok(p) => self.commit(p, false),
         }
     }

@@ -3,16 +3,20 @@
 //! models it lists, the ChatGPT sign-in, and saving through the audited
 //! owner-config path. Nothing here prints: the screen owns the terminal.
 
+pub(crate) mod inventory;
+
 use crate::config_audit_path;
 use crate::setup::{key_present, model_score};
 use anyhow::Result;
 use declass_boundary::audit::settings;
 use declass_config::Config;
+use declass_network::Channel;
 use declass_provider::backends::{self, FRONTIER_PRESETS};
 use declass_provider::endpoint::{ApprovedEndpoint, is_loopback_host};
 use declass_provider::{Dialect, Role};
 use declass_tui::setup::{
-    CloudProvider, Found, KeySource, LocalChoice, LocalServer, Outcome, Plan, SetupBackend, UrlInfo,
+    CloudProvider, Found, KeySource, LocalChoice, LocalKeyState, LocalServer, NetworkInfo, Outcome,
+    Plan, SetupBackend, UrlInfo,
 };
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -21,17 +25,18 @@ use toml::Value;
 
 struct Backend {
     cfg: Mutex<Config>,
+    local_required: bool,
     runtime: tokio::runtime::Handle,
     /// Each provider's model listing, for its models' vision capability.
     listings: Mutex<HashMap<String, serde_json::Value>>,
 }
 
-/// Runs the setup screen on this terminal. The configuration is saved (by the
-/// screen, after its review) or left untouched. `session_follows`: the first
-/// `declass` starts a session once setup is saved; `declass setup` ends there.
-pub async fn run(cfg: Config, session_follows: bool) -> Result<Outcome> {
+pub async fn run(cfg: Config, session_follows: bool, force_local: bool) -> Result<Outcome> {
+    let local_required =
+        force_local || (cfg.str("clearance.required")? == "top" && !owner_requires_top(&cfg));
     let backend = Arc::new(Backend {
         cfg: Mutex::new(cfg),
+        local_required,
         runtime: tokio::runtime::Handle::current(),
         listings: Mutex::default(),
     });
@@ -41,12 +46,43 @@ pub async fn run(cfg: Config, session_follows: bool) -> Result<Outcome> {
     )
 }
 
+fn cloud_destination(provider: &str) -> Option<String> {
+    let p = backends::frontier_preset(provider)?;
+    (p.auth == "api_key").then(|| declass_network::authority(p.base_url))?
+}
+
+fn grant(
+    cfg: &mut Config,
+    channel: Channel,
+    destination: &str,
+    audit: &std::path::Path,
+) -> Result<Option<String>> {
+    anyhow::ensure!(
+        declass_network::valid(destination) && cfg.policy().is_none(),
+        "network permission unavailable"
+    );
+    let key = channel.key();
+    let mut grants = cfg.list(key)?;
+    anyhow::ensure!(
+        !grants.iter().any(|d| d.eq_ignore_ascii_case(destination)),
+        "permission already granted"
+    );
+    grants.push(destination.to_owned());
+    let value = Value::Array(grants.into_iter().map(Value::String).collect());
+    cfg.allows(key, &value)?;
+    let update = settings::commit(cfg, audit, &[(key, value)], true, || Ok(()))
+        .map_err(anyhow::Error::msg)?;
+    Ok(update.warning)
+}
+
 /// The owner's own config requires top clearance, as setup saves it when no
 /// cloud model is chosen. A project's or a policy's requirement is theirs:
 /// setup never lifts it.
 fn owner_requires_top(cfg: &Config) -> bool {
     cfg.str("clearance.required").is_ok_and(|v| v == "top")
         && cfg.origin("clearance.required") == Some(declass_config::Origin::Owner)
+        // A bound equal to the owner's value can leave the origin unchanged.
+        && cfg.allows("clearance.required", &Value::String("standard".into())).is_ok()
 }
 
 /// `~/…` for a path under the home directory.
@@ -72,7 +108,41 @@ fn ranked(mut ids: Vec<String>, first: Option<&str>) -> Vec<String> {
     ids
 }
 
+// Check only endpoint binding metadata during discovery. Never read the secret here.
+fn local_key_state(cfg: &Config) -> Result<LocalKeyState> {
+    if cfg.bool("local.api_key_saved")? {
+        if crate::credentials::saved_key_path(cfg, "local").is_ok_and(|path| path.is_file()) {
+            return Ok(LocalKeyState::Configured);
+        }
+        return Ok(LocalKeyState::NeedsReplacement);
+    }
+    let env = cfg.str("local.api_key_env")?;
+    Ok(if env.is_empty() {
+        LocalKeyState::None
+    } else if key_present(&env) {
+        LocalKeyState::Configured
+    } else {
+        LocalKeyState::NeedsReplacement
+    })
+}
+
 impl SetupBackend for Backend {
+    fn grant_permission(
+        &self,
+        provider: Option<&str>,
+        destination: &str,
+    ) -> Result<Option<String>, String> {
+        let channel = match provider {
+            Some(name) if cloud_destination(name).as_deref() == Some(destination) => {
+                Channel::Frontier
+            }
+            Some(_) => return Err("Provider destination mismatch".into()),
+            None => Channel::Local,
+        };
+        let mut cfg = self.cfg.lock().unwrap();
+        grant(&mut cfg, channel, destination, &config_audit_path()).map_err(|e| e.to_string())
+    }
+
     fn scan(&self) -> Found {
         let signed_in = crate::plan_signed_in();
         let providers = FRONTIER_PRESETS
@@ -98,8 +168,64 @@ impl SetupBackend for Backend {
                 }
             })
             .collect();
-        let discovery = self.runtime.block_on(crate::setup::discover_servers());
+        let mut warnings = Vec::new();
+        let network = {
+            let mut cfg = self.cfg.lock().unwrap();
+            if cfg.refresh_network_lists().is_err() {
+                warnings.push(
+                    "Could not refresh network permissions. Check your owner config and press r."
+                        .into(),
+                );
+            }
+            let destinations = cfg.list("network.local.allow").unwrap_or_default();
+            let configured = cfg.str("local.base_url").ok().and_then(|base_url| {
+                let info = self.check_url(&base_url).ok()?;
+                Some(declass_tui::setup::SavedLocal {
+                    base_url,
+                    host_port: info.host_port,
+                    model: cfg.str("local.model").ok()?,
+                    key: local_key_state(&cfg).ok()?,
+                })
+            });
+            let allowed = cfg.list(Channel::Frontier.key()).unwrap_or_default();
+            let missing_cloud = FRONTIER_PRESETS
+                .iter()
+                .filter_map(|p| {
+                    let dest = cloud_destination(p.name)?;
+                    (!allowed.iter().any(|d| d.eq_ignore_ascii_case(&dest)))
+                        .then(|| (p.name.to_owned(), dest))
+                })
+                .collect();
+            NetworkInfo {
+                local_ports: inventory::ports(&destinations),
+                configured,
+                destinations,
+                cloud_grants: allowed.len(),
+                missing_cloud,
+                managed: cfg.policy().is_some(),
+            }
+        };
+        let (discovery, pending) = self
+            .runtime
+            .block_on(inventory::discover(&network.local_ports));
         let idle = crate::setup::idle_hints(&discovery.idle);
+        let presets = if discovery.servers.is_empty()
+            && pending.is_empty()
+            && !network.managed
+            && std::env::var_os("DECLASS_LOCAL_PORTS").is_none()
+        {
+            ["ollama", "lmstudio", "omlx", "llamacpp"]
+                .iter()
+                .filter_map(|name| backends::preset(name))
+                .filter(|p| !network.local_ports.contains(&p.port))
+                .map(|p| declass_tui::setup::Candidate {
+                    label: p.label.into(),
+                    port: p.port,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         let servers = discovery
             .servers
             .into_iter()
@@ -111,19 +237,21 @@ impl SetupBackend for Backend {
                 needs_key: s.needs_key,
             })
             .collect();
-        let mut warnings = Vec::new();
+
         if let Err(e) = declass_sandbox::detect() {
             warnings.push(format!(
                 "The command sandbox is unavailable ({e}); on Linux, install bubblewrap."
             ));
         }
         let cfg = self.cfg.lock().unwrap();
-        if cfg.list("network.local.allow").is_ok_and(|l| l.is_empty()) {
-            warnings.push(crate::setup::NETWORK_HINT.into());
-        }
         Found {
             providers,
             servers,
+            pending,
+            presets,
+            installed: inventory::installed(),
+            network: Some(network),
+            local_required: self.local_required,
             config_path: shown(&cfg.owner_path),
             warnings,
             idle,
@@ -149,6 +277,7 @@ impl SetupBackend for Backend {
                 ))
             });
         }
+        self.listings.lock().unwrap().remove(p.name);
         let key = key_value(key, p.api_key_env)?;
         let dialect = Dialect::parse(p.dialect).ok_or("unsupported dialect")?;
         let listing = self
@@ -195,14 +324,27 @@ impl SetupBackend for Backend {
     }
 
     fn check_url(&self, url: &str) -> Result<UrlInfo, String> {
-        let parsed = url::Url::parse(url).map_err(|e| format!("{url} is not an address: {e}"))?;
+        let parsed = url::Url::parse(url).map_err(|_| "Enter a valid model server address")?;
+        if !parsed.username().is_empty()
+            || parsed.password().is_some()
+            || parsed.query().is_some()
+            || parsed.fragment().is_some()
+            || url.chars().any(|c| c.is_control() || c.is_whitespace())
+            || url.contains(char::from(92))
+        {
+            return Err("Use a server URL without credentials, spaces, query or fragment.".into());
+        }
         if !matches!(parsed.scheme(), "http" | "https") {
             return Err("use an http:// or https:// address".into());
         }
         let host = parsed.host_str().ok_or("the address names no host")?;
         let port = parsed.port_or_known_default().unwrap_or(80);
+        let host_port = format!("{host}:{port}");
+        if !declass_network::valid(&host_port) {
+            return Err("Choose an exact, supported model host and a valid port.".into());
+        }
         Ok(UrlInfo {
-            host_port: format!("{host}:{port}"),
+            host_port,
             loopback: is_loopback_host(host),
             plaintext: parsed.scheme() == "http",
         })
@@ -227,6 +369,13 @@ impl SetupBackend for Backend {
         )
         .map_err(|e| e.message)?;
         let key = match &choice.key {
+            Some(KeySource::ConfiguredLocal) => {
+                let cfg = self.cfg.lock().unwrap();
+                if cfg.str("local.base_url").ok().as_deref() != Some(choice.base_url.as_str()) {
+                    return Err("The configured key belongs to another endpoint.".into());
+                }
+                crate::credentials::listing_key(&cfg, "local").map_err(|e| e.to_string())?
+            }
             Some(k) => Some(key_value(Some(k), "")?),
             None => None,
         };
@@ -331,6 +480,9 @@ fn save_plan(
 /// the provider's own variable `fallback`.
 fn key_value(key: Option<&KeySource>, fallback: &str) -> Result<String, String> {
     match key {
+        Some(KeySource::ConfiguredLocal) => {
+            Err("Local credentials require their original endpoint".into())
+        }
         Some(KeySource::Pasted(secret)) => Ok(secret.expose().trim().to_owned()),
         Some(KeySource::Env(name)) => {
             std::env::var(name).map_err(|_| format!("${name} is not set"))
@@ -358,6 +510,7 @@ fn changes(
             let (key_env, saved) = match (&choice.key, p.auth) {
                 (_, "chatgpt") => (String::new(), false),
                 (Some(KeySource::Pasted(_)), _) => (String::new(), true),
+                (Some(KeySource::ConfiguredLocal), _) => anyhow::bail!("invalid cloud key source"),
                 (Some(KeySource::Env(name)), _) => (name.clone(), false),
                 (None, _) => (p.api_key_env.to_owned(), false),
             };
@@ -388,18 +541,25 @@ fn changes(
             out.extend([
                 ("local.base_url", text(&choice.base_url)),
                 ("local.model", text(&choice.model)),
-                (
+            ]);
+            if matches!(choice.key, Some(KeySource::ConfiguredLocal)) {
+                anyhow::ensure!(
+                    cfg.str("local.base_url")? == choice.base_url,
+                    "local credential endpoint changed"
+                );
+            } else {
+                out.push((
                     "local.api_key_env",
                     text(match &choice.key {
                         Some(KeySource::Env(name)) => name,
                         _ => "",
                     }),
-                ),
-                (
+                ));
+                out.push((
                     "local.api_key_saved",
                     Value::Boolean(matches!(choice.key, Some(KeySource::Pasted(_)))),
-                ),
-            ]);
+                ));
+            }
             if let Some(host) = &choice.allow_host {
                 let mut allow = cfg.list("local.allowlist")?;
                 if !allow.contains(host) {
@@ -527,6 +687,32 @@ mod tests {
     }
 
     #[test]
+    fn a_matching_policy_bound_keeps_local_only_enforced_and_port_grants_read_only() {
+        let (dir, cfg) = config();
+        let policy = dir.path().join("policy.toml");
+        let top = "[clearance]\nrequired = 'top'\n";
+        std::fs::write(&cfg.owner_path, top).unwrap();
+        std::fs::write(&policy, top).unwrap();
+        let mut cfg = Config::load_with(
+            &cfg.owner_path,
+            None,
+            Some(&declass_config::PolicyFile::new(policy)),
+        )
+        .unwrap();
+        assert!(!owner_requires_top(&cfg));
+        assert!(
+            grant(
+                &mut cfg,
+                Channel::Local,
+                "127.0.0.1:11434",
+                &dir.path().join("audit.jsonl")
+            )
+            .is_err()
+        );
+        assert_eq!(std::fs::read_to_string(&cfg.owner_path).unwrap(), top);
+    }
+
+    #[test]
     fn provider_rotation_never_retargets_a_running_client_or_leaks_keys() {
         use declass_provider::saved_key::SavedKey;
         use declass_tui::setup::{CloudChoice, Secret};
@@ -583,6 +769,194 @@ mod tests {
                 .unwrap(),
             "second-test-secret"
         );
+    }
+
+    #[test]
+    fn legacy_local_key_requires_replacement_before_use() {
+        let (dir, cfg) = config();
+        let url = "http://192.0.2.7:8080/v1";
+        std::fs::write(
+            &cfg.owner_path,
+            format!("[local]\nbase_url='{url}'\napi_key_saved=true\n"),
+        )
+        .unwrap();
+        let mut cfg = Config::load(&cfg.owner_path, None).unwrap();
+        assert_eq!(
+            local_key_state(&cfg).unwrap(),
+            LocalKeyState::NeedsReplacement
+        );
+        assert!(crate::credentials::listing_key(&cfg, "local").is_err());
+        let plan = Plan {
+            local: Some(LocalChoice {
+                base_url: url.into(),
+                model: "omlx-coding".into(),
+                key: Some(KeySource::Pasted(declass_tui::setup::Secret::new(
+                    "replacement-test-key",
+                ))),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let audit = dir.path().join("audit.jsonl");
+        save_plan(&mut cfg, &plan, &HashMap::new(), &audit).unwrap();
+        assert_eq!(local_key_state(&cfg).unwrap(), LocalKeyState::Configured);
+        assert_eq!(
+            crate::credentials::listing_key(&cfg, "local")
+                .unwrap()
+                .as_deref(),
+            Some("replacement-test-key")
+        );
+        for file in [audit, cfg.owner_path] {
+            assert!(
+                !std::fs::read_to_string(file)
+                    .unwrap()
+                    .contains("replacement-test-key")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn lan_permission_is_exact_and_preserves_the_endpoint_key() {
+        let (dir, mut cfg) = config();
+        let audit = dir.path().join("audit.jsonl");
+        let mut plan = Plan {
+            local: Some(LocalChoice {
+                base_url: "http://192.0.2.7:8080/v1".into(),
+                model: "omlx-coding".into(),
+                allow_host: Some("192.0.2.7:8080".into()),
+                plaintext: true,
+                key: Some(KeySource::Pasted(declass_tui::setup::Secret::new(
+                    "test-secret-local",
+                ))),
+            }),
+            cloud: None,
+            lift_top: false,
+        };
+        save_plan(&mut cfg, &plan, &HashMap::new(), &audit).unwrap();
+        let slot = cfg.str("local.api_key_slot").unwrap();
+        for bad in ["*:8080", "omlx:0", "omlx:8080/v1", "user@omlx:8080"] {
+            assert!(grant(&mut cfg, Channel::Local, bad, &audit).is_err());
+        }
+        grant(&mut cfg, Channel::Local, "192.0.2.7:8080", &audit).unwrap();
+        assert_eq!(cfg.list("network.local.allow").unwrap(), ["192.0.2.7:8080"]);
+        assert_eq!(cfg.list("local.allowlist").unwrap(), ["192.0.2.7:8080"]);
+        assert!(cfg.list("network.frontier.allow").unwrap().is_empty());
+        plan.local.as_mut().unwrap().key = Some(KeySource::ConfiguredLocal);
+        plan.local.as_mut().unwrap().model = "other-model".into();
+        save_plan(&mut cfg, &plan, &HashMap::new(), &audit).unwrap();
+        assert_eq!(cfg.str("local.api_key_slot").unwrap(), slot);
+        assert_eq!(
+            crate::credentials::listing_key(&cfg, "local")
+                .unwrap()
+                .as_deref(),
+            Some("test-secret-local")
+        );
+        assert!(
+            !std::fs::read_to_string(audit)
+                .unwrap()
+                .contains("test-secret-local")
+        );
+        plan.local.as_mut().unwrap().base_url = "http://omlx:8080/v1".into();
+        assert!(changes(&cfg, &plan, &HashMap::new()).is_err());
+        let backend = Backend {
+            cfg: Mutex::new(cfg),
+            local_required: false,
+            runtime: tokio::runtime::Handle::current(),
+            listings: Mutex::default(),
+        };
+        assert_eq!(
+            backend.check_url("http://omlx:8080/v1").unwrap().host_port,
+            "omlx:8080"
+        );
+        for bad in [
+            "http://key@omlx:8080/v1",
+            "http://omlx:8080/v1?key=bad",
+            "https://omlx:0/v1",
+            "https://omlx/#frag",
+        ] {
+            assert!(backend.check_url(bad).is_err());
+        }
+    }
+
+    #[test]
+    fn network_refresh_preserves_conflict_checks_for_other_settings() {
+        let (dir, mut cfg) = config();
+        let audit = dir.path().join("audit.jsonl");
+        std::fs::write(
+            &cfg.owner_path,
+            "[network.local]\nallow=['gpu.internal:8443']\n",
+        )
+        .unwrap();
+        cfg.refresh_network_lists().unwrap();
+        assert_eq!(
+            cfg.list("network.local.allow").unwrap(),
+            ["gpu.internal:8443"]
+        );
+        grant(&mut cfg, Channel::Frontier, "api.z.ai:443", &audit).unwrap();
+        std::fs::write(&cfg.owner_path, "[local]\nmodel='changed'\n").unwrap();
+        cfg.refresh_network_lists().unwrap();
+        assert!(cfg.list("network.local.allow").unwrap().is_empty());
+        assert!(cfg.list("network.frontier.allow").unwrap().is_empty());
+        assert!(grant(&mut cfg, Channel::Local, "127.0.0.1:9001", &audit).is_err());
+    }
+
+    #[test]
+    fn cloud_grant_appends_only_the_selected_api_authority() {
+        let (dir, cfg) = config();
+        let audit = dir.path().join("audit.jsonl");
+        std::fs::write(&cfg.owner_path, "[network.frontier]\nallow=['api.openai.com:443']\n[network.local]\nallow=['gpu.internal:8443']\n").unwrap();
+        let mut cfg = Config::load(&cfg.owner_path, None).unwrap();
+        assert!(cloud_destination("https://example.org").is_none());
+        let dest = cloud_destination("zai").unwrap();
+        assert_eq!(dest, "api.z.ai:443");
+        grant(&mut cfg, Channel::Frontier, &dest, &audit).unwrap();
+        let saved = Config::load(&cfg.owner_path, None).unwrap();
+        assert_eq!(
+            saved.list("network.frontier.allow").unwrap(),
+            ["api.openai.com:443", "api.z.ai:443"]
+        );
+        assert_eq!(
+            saved.list("network.local.allow").unwrap(),
+            ["gpu.internal:8443"]
+        );
+        assert!(
+            std::fs::read_to_string(audit)
+                .unwrap()
+                .contains("network.frontier.allow")
+        );
+    }
+
+    #[test]
+    fn granting_one_loopback_port_preserves_grants_and_audits_without_selecting_a_model() {
+        let (dir, cfg) = config();
+        let audit = dir.path().join("audit.jsonl");
+        std::fs::write(
+            &cfg.owner_path,
+            "[network.local]\nallow=['gpu.internal:8443']\n",
+        )
+        .unwrap();
+        let mut cfg = Config::load(&cfg.owner_path, None).unwrap();
+        assert!(grant(&mut cfg, Channel::Local, "127.0.0.1:0", &audit).is_err());
+        assert!(
+            grant(&mut cfg, Channel::Local, "127.0.0.1:9001", &audit)
+                .unwrap()
+                .is_none()
+        );
+        let saved = Config::load(&cfg.owner_path, None).unwrap();
+        assert_eq!(
+            saved.list("network.local.allow").unwrap(),
+            ["gpu.internal:8443", "127.0.0.1:9001"]
+        );
+        assert_eq!(saved.str("local.model").unwrap(), "");
+        assert!(saved.list("network.frontier.allow").unwrap().is_empty());
+        assert!(
+            std::fs::read_to_string(&audit)
+                .unwrap()
+                .contains("network.local.allow")
+        );
+        assert!(grant(&mut cfg, Channel::Local, "127.0.0.1:9001", &audit).is_err());
+        std::fs::write(&cfg.owner_path, "[network.local]\nallow=[]\n").unwrap();
+        assert!(grant(&mut cfg, Channel::Local, "127.0.0.1:9002", &audit).is_err());
     }
 
     #[test]

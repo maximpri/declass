@@ -24,6 +24,7 @@ pub use declass_config::policy::{Policy, PolicyError, PolicyFile, PolicyMeta, Po
 /// none.
 #[derive(Clone, Default)]
 pub struct Hooks {
+    required: Option<Arc<dyn declass_boundary::audit::RequiredAudit>>,
     audit: Vec<Arc<dyn AuditSubscriber>>,
     end: Vec<Arc<dyn EndHook>>,
 }
@@ -42,6 +43,19 @@ impl std::fmt::Debug for Hooks {
 }
 
 impl Hooks {
+    pub fn with_mandatory_audit(
+        mut self,
+        sink: Arc<dyn declass_boundary::audit::RequiredAudit>,
+    ) -> Self {
+        self.required = Some(sink);
+        self
+    }
+    pub fn mandatory_log(&self) -> Option<AuditLog> {
+        self.required
+            .as_ref()
+            .map(|sink| AuditLog::minimized(sink.clone()))
+    }
+
     /// Adds an audit subscriber (see [`AuditSubscriber`] for delivery and
     /// failure).
     pub fn subscribe(mut self, subscriber: Arc<dyn AuditSubscriber>) -> Self {
@@ -56,7 +70,7 @@ impl Hooks {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.audit.is_empty() && self.end.is_empty()
+        self.required.is_none() && self.audit.is_empty() && self.end.is_empty()
     }
 
     pub(crate) fn has_end_hooks(&self) -> bool {

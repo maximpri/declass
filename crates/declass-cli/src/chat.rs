@@ -80,6 +80,9 @@ pub(crate) struct ChatArgs {
 pub(crate) struct Inbox {
     queue: Mutex<Queue>,
     ready: Condvar,
+    // A question must follow the tool entry it refers to, even between
+    // transcript polls. Do not keep a turn's sink alive after it finishes.
+    turn: Mutex<std::sync::Weak<Mutex<Follow>>>,
 }
 
 #[derive(Default)]
@@ -358,10 +361,29 @@ struct AskInline {
 }
 
 impl AskInline {
-    fn ask(&self, action: &Action) -> bool {
+    fn ask(&self, action: &Action, call_id: Option<&str>) -> bool {
+        if call_id.is_some() && self.screen.workspace().is_some() {
+            let turn = self
+                .inbox
+                .turn
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .upgrade();
+            if let Some(follow) = turn {
+                follow
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .drain();
+            }
+        }
         let mark = self.inbox.mark();
-        self.screen.ask(&approve::describe(self.mode, action));
+        self.screen
+            .ask(&approve::describe(self.mode, action), call_id);
         let answer = self.inbox.answer_after(mark, &self.interrupted);
+        let yes = answer.as_deref().is_some_and(approve::is_yes);
+        if let Some(workspace) = self.screen.workspace() {
+            workspace.approval_decided(yes);
+        }
         if let Some(line) = answer.as_ref()
             && matches!(parse(line), Command::Plan(_))
         {
@@ -370,19 +392,24 @@ impl AskInline {
             self.screen.line("denied; planning command queued");
             return false;
         }
-        let yes = answer.as_deref().is_some_and(approve::is_yes);
-        self.screen.line(if yes { "approved" } else { "denied" });
+        if self.screen.workspace().is_none() {
+            self.screen.line(if yes { "approved" } else { "denied" });
+        }
         yes
     }
 }
 
 impl Approver for AskInline {
     fn approve(&self, action: &Action) -> bool {
+        self.approve_call(action, None)
+    }
+
+    fn approve_call(&self, action: &Action, call_id: Option<&str>) -> bool {
         match tokio::runtime::Handle::try_current().map(|h| h.runtime_flavor()) {
             Ok(tokio::runtime::RuntimeFlavor::MultiThread) => {
-                tokio::task::block_in_place(|| self.ask(action))
+                tokio::task::block_in_place(|| self.ask(action, call_id))
             }
-            _ => self.ask(action),
+            _ => self.ask(action, call_id),
         }
     }
 }
@@ -695,11 +722,10 @@ impl Screen {
     }
 
     /// An approval question; the answer is the next line.
-    fn ask(&self, question: &str) {
+    fn ask(&self, question: &str, call_id: Option<&str>) {
         match self {
             Screen::Plain { .. } => self.text(&format!("{question}approve? answer y or n: ")),
-            // The input line asks (`approve? y/n>`).
-            Screen::Live(c) => c.text(question),
+            Screen::Live(c) => c.request_approval(question, call_id),
         }
     }
 
@@ -820,6 +846,11 @@ fn show_privacy(
         return;
     }
     match crate::privacy::collect(ws, cfg, mode, frontier_url, local_url) {
+        Ok(report) if !files && screen.workspace().is_some() => {
+            if let Some(workspace) = screen.workspace() {
+                workspace.preview(report.summary(), report.render(false));
+            }
+        }
         Ok(report) => screen.line(&report.render(files)),
         Err(_) => screen.line(
             "Privacy preview unavailable; run `declass privacy` to inspect the configuration.",
@@ -847,7 +878,7 @@ async fn first_message(
     bool,
     bool,
 )> {
-    if !matches!(screen, Screen::Plain { tty: false }) {
+    if matches!(screen, Screen::Plain { tty: true }) {
         screen.line("a new session starts with your first message; /help lists the commands");
     }
     screen.prompt();
@@ -991,7 +1022,7 @@ Add --no-privacy to confirm, or use --mode hybrid."
         let frontier = mode != Mode::TopClearance;
         let local = mode != Mode::Passthrough && local_enabled(&cfg, mode)?;
         if crate::setup::needs_first_run(&cfg, frontier, local)? {
-            match crate::setup_screen::run(cfg, true).await? {
+            match crate::setup_screen::run(cfg, true, !frontier).await? {
                 declass_tui::setup::Outcome::Saved { .. } => {}
                 declass_tui::setup::Outcome::Cancelled => {
                     eprintln!(
@@ -1026,7 +1057,7 @@ Add --no-privacy to confirm, or use --mode hybrid."
     // The terminal is given back on every way out.
     let _closing = Closing(screen.clone());
     // Refused before anything else when approval is on and nobody can answer.
-    let oversight = approve::session_oversight(&cfg, |mode| {
+    let oversight = approve::session_oversight(&cfg, screen.workspace().is_none(), |mode| {
         Arc::new(AskInline {
             mode,
             inbox: inbox.clone(),
@@ -1066,6 +1097,8 @@ Add --no-privacy to confirm, or use --mode hybrid."
                 local: (mode != Mode::Passthrough && local_enabled(&cfg, mode).unwrap_or(false))
                     .then(|| cfg.str("local.model").ok())
                     .flatten(),
+                local_location: local_location(cfg.str("local.base_url").ok().as_deref()),
+                approval: cfg.str("oversight.approve").unwrap_or_default(),
                 budget_requests: cfg.int("session.frontier_requests").unwrap_or(0) as u64,
                 ..Status::default()
             });
@@ -1253,9 +1286,10 @@ Add --no-privacy to confirm, or use --mode hybrid."
         if let Some(next) = switch {
             runtime_restart = false;
             screen.line(&format!(
-                "session {id} ({}) left open ({} frontier request(s) so far); continue it with: declass --resume {id}",
+                "session {id} ({}) left open ({} {} request(s) so far); continue it with: declass --resume {id}",
                 mode_name(mode),
-                stats.frontier_requests()
+                stats.frontier_requests(),
+                worker_label(mode)
             ));
             screen.line(
                 "top clearance: a new session starts with your next message. Only the local \
@@ -1273,7 +1307,7 @@ reaches the frontier; leaving top clearance needs a new session.",
             start_goal = false;
             continue;
         }
-        farewell(id, &terminal, &stats);
+        farewell(id, &terminal, &stats, manifest.mode);
         return Ok(terminal.exit_code());
     }
 }
@@ -1463,17 +1497,18 @@ pub(crate) fn conclude_session(
 }
 
 /// A session invocation's last line: how to continue it, or why it stopped.
-pub(crate) fn farewell(id: &str, terminal: &Terminal, stats: &RunStats) {
+pub(crate) fn farewell(id: &str, terminal: &Terminal, stats: &RunStats, mode: Mode) {
+    let worker = worker_label(mode);
     match terminal {
         Terminal::Completed { .. } => {
             println!(
-                "session {id} closed ({} frontier request(s) in total)",
+                "session {id} closed ({} {worker} request(s) in total)",
                 stats.frontier_requests()
             );
         }
         Terminal::Open { .. } => {
             println!(
-                "session {id} left open ({} frontier request(s) so far); continue with: declass --resume {id}",
+                "session {id} left open ({} {worker} request(s) so far); continue with: declass --resume {id}",
                 stats.frontier_requests()
             );
         }
@@ -1637,6 +1672,9 @@ pub(crate) struct Open<'s> {
 /// closes it (`true`), and may ask for the session to start again in
 /// another mode or planning state.
 pub(crate) trait Front {
+    fn has_workspace_header(&self) -> bool {
+        false
+    }
     /// A new session opens in planning mode (`/plan` before its first message).
     fn starts_planning(&self) -> bool {
         false
@@ -1681,7 +1719,16 @@ pub(crate) async fn converse<F: Front>(
         .setup(
             deadline,
             prepare(
-                ws, manifest, cfg, oversight, run_dir, limits, audit, hooks, planning,
+                ws,
+                manifest,
+                cfg,
+                oversight,
+                run_dir,
+                limits,
+                audit,
+                hooks,
+                planning,
+                front.has_workspace_header(),
             ),
         )
         .await
@@ -1789,6 +1836,10 @@ struct ChatFront<'x> {
 }
 
 impl Front for ChatFront<'_> {
+    fn has_workspace_header(&self) -> bool {
+        self.io.screen.workspace().is_some()
+    }
+
     fn starts_planning(&self) -> bool {
         self.start_planning
     }
@@ -1936,7 +1987,7 @@ async fn conduct(
         if !session.is_planning() {
             io.screen.line(plan_status(false));
         }
-        recap(session, &manifest.run_id, &io.screen);
+        recap(session, &manifest.run_id, &io.screen, manifest.mode);
         if goals.current().is_some() {
             io.screen.line(&goals.describe());
         }
@@ -2124,7 +2175,7 @@ async fn conduct(
             }
             Command::Status => say(&format!(
                 "{}\n{}",
-                status(session, &manifest.run_id, cfg),
+                status(session, &manifest.run_id, cfg, manifest.mode),
                 goals.describe(),
             )),
             Command::Diff => io.screen.diff(&local_diff(git, ws, run_dir, presenter)),
@@ -2402,6 +2453,10 @@ async fn take_turn(
         None => printed(t.shown.clone()),
     };
     let shared = Arc::new(Mutex::new(Follow::new(path, from, sink)));
+    *io.inbox
+        .turn
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::downgrade(&shared);
     let follower = tokio::spawn(following(shared.clone(), done.clone()));
     let steering = session.steering();
     let mut held = Vec::new();
@@ -2716,6 +2771,25 @@ passthrough --no-privacy`"
     }
 }
 
+fn worker_label(mode: Mode) -> &'static str {
+    if mode == Mode::TopClearance {
+        "local model"
+    } else {
+        "frontier"
+    }
+}
+
+fn local_location(base: Option<&str>) -> Option<&'static str> {
+    let url = url::Url::parse(base?).ok()?;
+    Some(
+        if declass_provider::endpoint::is_loopback_host(url.host_str()?) {
+            "Loopback"
+        } else {
+            "Remote server"
+        },
+    )
+}
+
 /// How the mode reads in the status bar.
 fn mode_name(mode: Mode) -> &'static str {
     match mode {
@@ -2753,6 +2827,15 @@ fn show_status(
         mode: mode_name(manifest.mode).to_owned(),
         frontier: manifest.frontier_model.clone(),
         local,
+        local_location: local_location(
+            manifest
+                .local
+                .as_ref()
+                .map(|l| l.base_url.clone())
+                .or_else(|| cfg.str("local.base_url").ok())
+                .as_deref(),
+        ),
+        approval: cfg.str("oversight.approve").unwrap_or_default(),
         turns: u32::try_from(session.turns()).unwrap_or(u32::MAX),
         requests: s.frontier_requests(),
         budget_requests: u64::try_from(cfg.int("session.frontier_requests").unwrap_or(0))
@@ -2770,10 +2853,11 @@ fn show_status(
 }
 
 /// The last few turns of a resumed session.
-fn recap(session: &Session<'_>, id: &str, screen: &Screen) {
+fn recap(session: &Session<'_>, id: &str, screen: &Screen, mode: Mode) {
+    let worker = worker_label(mode);
     let history: &[Exchange] = session.history();
     screen.line(&format!(
-        "session {id} resumed: {} turn(s), {} frontier request(s) so far",
+        "session {id} resumed: {} turn(s), {} {worker} request(s) so far",
         session.turns(),
         session.stats().frontier_requests()
     ));
@@ -2817,13 +2901,14 @@ fn minutes(d: Duration) -> String {
 }
 
 /// `/status`.
-fn status(session: &Session<'_>, id: &str, cfg: &declass_config::Config) -> String {
+fn status(session: &Session<'_>, id: &str, cfg: &declass_config::Config, mode: Mode) -> String {
+    let worker = worker_label(mode);
     let s = session.stats();
     let int = |k: &str| cfg.int(k).unwrap_or(0);
     format!(
         "session {id}\n{}\n\
 turns {} · tool calls {}\n\
-frontier requests {} of {} for the session (each turn at most {})\n\
+{worker} requests {} of {} for the session (each turn at most {})\n\
 tokens {} in ({} cached), {} out\n\
 agent working time {} of {}m (each turn at most {}m)",
         plan_status(session.is_planning()),
@@ -3321,7 +3406,7 @@ mod tests {
                 screen: Screen::Plain { tty: false },
             };
             assert_eq!(
-                ask.ask(&Action {
+                ask.approve(&Action {
                     tool: "write_file".to_owned(),
                     risk: declass_agent::oversight::Risk::Write,
                     path: Some("source.rs".to_owned()),

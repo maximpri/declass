@@ -257,6 +257,10 @@ struct Report {
 
 #[derive(Debug)]
 pub struct Reviewed {
+    pub revision: u32,
+    pub files: usize,
+    /// In-memory coverage for the release gate. Never serialize paths in receipts.
+    pub reviewed_files: BTreeMap<PathBuf, String>,
     pub blocked: bool,
     pub incomplete: bool,
     pub confirmed_high: usize,
@@ -536,6 +540,11 @@ pub(crate) async fn finish(
     };
     if base.snapshot.incomplete || current.incomplete {
         report.coverage_gaps.insert("inventory");
+    }
+    if audit.is_mandatory()
+        && (base.snapshot.excluded_directories != 0 || current.excluded_directories != 0)
+    {
+        report.coverage_gaps.insert("excluded_directories");
     }
     let mut high_count = 0;
     let mut context_budget = settings.max_candidates.min(declass_review::MAX_CANDIDATES);
@@ -822,13 +831,15 @@ pub(crate) async fn finish(
     report.incomplete = !report.coverage_gaps.is_empty();
     report.blocked |= report.incomplete && settings.block_incomplete;
     report.seconds = start.elapsed().as_secs_f64();
-    declass_fs::host::persist(wait, || {
-        declass_fs::private::write_private(
-            &run_dir.join(REPORT),
-            &serde_json::to_vec_pretty(&report).unwrap(),
-        )
-    })
-    .map_err(|_| "cannot store security review report")?;
+    if !audit.is_mandatory() {
+        declass_fs::host::persist(wait, || {
+            declass_fs::private::write_private(
+                &run_dir.join(REPORT),
+                &serde_json::to_vec_pretty(&report).unwrap(),
+            )
+        })
+        .map_err(|_| "cannot store security review report")?;
+    }
     let rules: BTreeSet<_> = report.findings.iter().map(|f| f.rule.clone()).collect();
     audit.record(AuditEvent::SecurityReview {
         changed_files: report.changed_files,
@@ -875,7 +886,11 @@ pub(crate) async fn finish(
     }
     for finding in &report.findings {
         if text.len() + finding.report.len() > 32_000 {
-            text.push_str("\nFurther findings are in the private security-review.json report.");
+            if audit.is_mandatory() {
+                text.push_str("\nFurther findings omitted from this summary.");
+            } else {
+                text.push_str("\nFurther findings are in the private security-review.json report.");
+            }
             break;
         }
         text.push_str("\n\n");
@@ -885,6 +900,9 @@ pub(crate) async fn finish(
         text.push_str("\nFull external scanner output is kept privately under security-scanners/ in this run directory; it is not sent to a model.");
     }
     Ok(Reviewed {
+        revision: report.revision,
+        files: current.files.len(),
+        reviewed_files: report.reviewed_files,
         blocked: report.blocked,
         incomplete: report.incomplete,
         confirmed_high: high_count,

@@ -73,6 +73,8 @@ impl<T: Send + 'static> Job<T> {
 
 #[derive(Default)]
 pub struct ModelsView {
+    pub(crate) doctor_scroll: usize,
+    pub(crate) doctor_max: usize,
     pub(crate) panel: Panel,
     pub(crate) servers: Option<Vec<LocalServer>>,
     /// Selected (server, model) choice.
@@ -125,7 +127,7 @@ impl ModelsView {
     }
 }
 
-pub(crate) fn draw(f: &mut Frame, app: &App, area: Rect) {
+pub(crate) fn draw(f: &mut Frame, app: &mut App, area: Rect) {
     match app.models.panel {
         Panel::Doctor => draw_doctor(f, app, area),
         Panel::Servers => draw_servers(f, app, area),
@@ -133,7 +135,7 @@ pub(crate) fn draw(f: &mut Frame, app: &App, area: Rect) {
     }
 }
 
-fn draw_doctor(f: &mut Frame, app: &App, area: Rect) {
+fn draw_doctor(f: &mut Frame, app: &mut App, area: Rect) {
     let (title, lines) = match &app.doctor {
         None => (" doctor ".to_owned(), vec![Line::from("d runs the checks")]),
         Some((online, checks)) => {
@@ -141,27 +143,47 @@ fn draw_doctor(f: &mut Frame, app: &App, area: Rect) {
             for c in checks {
                 lines.push(Line::from(vec![
                     Span::styled(format!("{:<5}", c.status), status_style(&c.status)),
-                    Span::raw(format!("{:<16} {}", c.name, c.detail)),
+                    Span::raw(format!(
+                        " {} · {}",
+                        c.name,
+                        crate::term::safe(&c.detail).replace('\n', " ")
+                    )),
                 ]));
                 if let Some(fix) = &c.fix {
                     lines.push(Line::styled(
-                        format!("      fix: {}", fix.replace('\n', "; ")),
-                        Style::new().fg(Color::DarkGray),
+                        format!("      fix: {}", crate::term::safe(fix).replace('\n', " ")),
+                        Style::new().fg(Color::Reset),
                     ));
                 }
             }
             let mode = if *online {
-                "online: listings, context windows, cache and vision prompts"
+                "online: listings, cache and vision prompts"
             } else {
-                "offline: no network; o checks the servers"
+                "offline: no network"
             };
             (format!(" doctor ({mode}) "), lines)
         }
     };
+    let width = area.width.saturating_sub(2) as usize;
+    let rows: Vec<_> = lines
+        .into_iter()
+        .flat_map(|l| crate::workspace::ansi::wrap_widths(&l, width, width))
+        .collect();
+    let height = area.height.saturating_sub(2) as usize;
+    let view = &mut app.models;
+    view.doctor_max = rows.len().saturating_sub(height);
+    view.doctor_scroll = view.doctor_scroll.min(view.doctor_max);
+    let mut block = crate::ui::frame().title(crate::ui::fit(&title, width));
+    if view.doctor_max > 0 {
+        block = block.title_bottom(format!(
+            " J/K scroll · {}–{} / {} ",
+            view.doctor_scroll + 1,
+            view.doctor_scroll + height,
+            rows.len()
+        ));
+    }
     f.render_widget(
-        Paragraph::new(lines)
-            .wrap(Wrap { trim: false })
-            .block(crate::ui::frame().title(title)),
+        Paragraph::new(rows[view.doctor_scroll..].to_vec()).block(block),
         area,
     );
 }
@@ -169,42 +191,43 @@ fn draw_doctor(f: &mut Frame, app: &App, area: Rect) {
 fn draw_servers(f: &mut Frame, app: &App, area: Rect) {
     let view = &app.models;
     let mut lines = Vec::new();
+    let mut picked = None;
     if view.detecting.is_some() {
-        lines.push(Line::from("looking on 127.0.0.1 (preset ports only)…"));
+        lines.push(Line::from("Checking authorized loopback ports…"));
     }
     match &view.servers {
         None => {}
         Some(servers) if servers.is_empty() => lines.push(Line::from(
-            "no local server answered on the loopback preset ports; start Ollama, LM Studio, \
-llama.cpp, vLLM, oMLX or mlx_lm.server, then l again",
+            "No server responded on an authorized port. Start your model server and press l to retry. Use declass setup to review ports.",
         )),
         Some(servers) => {
             let mut i = 0;
             for s in servers {
                 lines.push(Line::styled(
-                    format!("{} at {}", s.backend, s.base_url),
+                    format!("{} at {}", crate::term::safe(&s.backend), crate::term::safe(&s.base_url)),
                     Style::new().add_modifier(Modifier::BOLD),
                 ));
                 if s.needs_key {
                     lines.push(Line::styled(
                         "  needs an API key: give it one with `declass setup`",
-                        Style::new().fg(Color::DarkGray),
+                        Style::new().fg(Color::Reset),
                     ));
                 } else if s.models.is_empty() {
                     lines.push(Line::styled(
                         "  lists no models",
-                        Style::new().fg(Color::DarkGray),
+                        Style::new().fg(Color::Reset),
                     ));
                 }
                 for m in &s.models {
                     let selected = i == view.pick;
                     let style = if selected {
-                        Style::new().add_modifier(Modifier::REVERSED)
+                        picked = Some(lines.len());
+                        Style::new().fg(Color::LightCyan).add_modifier(Modifier::REVERSED)
                     } else {
                         Style::new()
                     };
                     lines.push(Line::styled(
-                        format!("  {} {m}", if selected { ">" } else { " " }),
+                        format!("  {} {}", if selected { ">" } else { " " }, crate::term::safe(m)),
                         style,
                     ));
                     i += 1;
@@ -217,13 +240,31 @@ llama.cpp, vLLM, oMLX or mlx_lm.server, then l again",
         app.cfg.str("local.base_url").unwrap_or_default(),
         app.cfg.str("local.model").unwrap_or_default()
     );
-    lines.push(Line::styled(configured, Style::new().fg(Color::DarkGray)));
-    f.render_widget(
-        Paragraph::new(lines)
-            .wrap(Wrap { trim: false })
-            .block(crate::ui::frame().title(" local servers ([ ] pick, u use) ")),
-        area,
-    );
+    lines.push(Line::styled(configured, Style::new().fg(Color::Reset)));
+    let width = area.width.saturating_sub(2) as usize;
+    let height = area.height.saturating_sub(2) as usize;
+    let mut rows = Vec::new();
+    let mut start = 0;
+    for (i, line) in lines.iter().enumerate() {
+        let at = rows.len();
+        rows.extend(crate::workspace::ansi::wrap_widths(line, width, width));
+        if Some(i) == picked {
+            start = at.min(rows.len().saturating_sub(height));
+        }
+    }
+    let mut block = crate::ui::frame().title(" local servers ([ ] pick, u use) ");
+    if picked.is_some() {
+        block = block.title_bottom(format!(
+            " Model {} of {} ",
+            view.pick + 1,
+            view.servers
+                .iter()
+                .flatten()
+                .map(|s| s.models.len())
+                .sum::<usize>()
+        ));
+    }
+    f.render_widget(Paragraph::new(rows[start..].to_vec()).block(block), area);
 }
 
 fn draw_cache(f: &mut Frame, app: &App, area: Rect) {

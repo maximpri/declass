@@ -623,7 +623,11 @@ reply, which is presented as `Source::Web` like any result.
 ### Process-wide destination policy
 
 `declass_cli::main_with` requires a policy before dispatch. Config loading installs a single
-immutable `declass-network` policy for all threads, including discovery and diagnostics.
+`declass-network` policy source for all threads, including discovery and diagnostics.
+Unmanaged sessions pin the owner path and audit directory and validate the current
+owner lists on each decision. Invalid snapshots deny access. Managed and receipt-bound
+policies stay fixed. Setup saves grants through the audited owner transaction and
+continues without restarting or transferring credentials between processes.
 The six owner lists start empty. The model HTTP factory preserves the role, the third-party
 client takes an explicit channel, and the command proxy checks the commands list. Web DNS
 requires a separate check before lookup. Unpinned HTTP clients use the shared DNS resolver,

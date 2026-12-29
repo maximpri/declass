@@ -20,6 +20,7 @@
 //! drawn through [`ansi`], which draws no escape sequence of its own.
 
 pub(crate) mod ansi;
+mod approval;
 mod cells;
 mod interaction;
 mod panel;
@@ -77,6 +78,9 @@ pub struct Status {
     pub frontier: String,
     /// The local model, when the session has one.
     pub local: Option<String>,
+    /// Transport location only. A loopback URL may itself be a tunnel.
+    pub local_location: Option<&'static str>,
+    pub approval: String,
     pub turns: u32,
     /// Frontier requests and tool calls so far.
     pub requests: u64,
@@ -149,6 +153,9 @@ enum Msg {
     RecoverDraft(String),
     Lines(Vec<String>),
     Text(String),
+    Preview(Vec<(String, String)>, String),
+    Approval(String, Option<String>),
+    Decision(bool),
     Diff(String),
     Entry(Box<Entry>),
     Stream(Streamed),
@@ -280,6 +287,22 @@ impl Workspace {
     /// Text shown as is (made safe).
     pub fn text(&self, text: &str) {
         self.send(Msg::Text(text.to_owned()));
+    }
+
+    /// Policy information for the first message and Privacy inspector.
+    pub fn preview(&self, summary: Vec<(String, String)>, report: String) {
+        self.send(Msg::Preview(summary, report));
+    }
+    /// The tool ID selects its existing filtered preview, never an arbitrary file.
+    pub fn request_approval(&self, question: &str, call_id: Option<&str>) {
+        self.send(Msg::Approval(
+            question.to_owned(),
+            call_id.map(str::to_owned),
+        ));
+    }
+
+    pub fn approval_decided(&self, approved: bool) {
+        self.send(Msg::Decision(approved));
     }
 
     /// A diff, coloured by line.
@@ -524,10 +547,12 @@ pub(crate) struct State {
     editor: Editor,
     mode: Mode,
     answering: bool,
-    /// The last text shown: an approval question while one waits.
+    /// Only an explicit operator approval can create a decision prompt.
+    summary: Vec<(String, String)>,
     question: Option<String>,
     /// The approval dialog's choice: false denies (the default).
     approve: bool,
+    review: approval::Review,
     status: Status,
     /// How the last turn ended, for the status badge.
     ended: Option<TurnEnd>,
@@ -578,6 +603,8 @@ pub(crate) struct State {
     settings: Option<Settings>,
     app: Option<crate::app::App>,
     overlay: bool,
+    settings_visible: bool,
+    frame_height: u16,
     ticked: Instant,
     started: Instant,
     dirty: bool,
@@ -595,8 +622,10 @@ impl State {
             editor: Editor::default(),
             mode: Mode::Hidden,
             answering: false,
+            summary: Vec::new(),
             question: None,
             approve: false,
+            review: Default::default(),
             status: Status::default(),
             ended: None,
             hooks,
@@ -633,6 +662,8 @@ impl State {
             settings: None,
             app: None,
             overlay: false,
+            settings_visible: true,
+            frame_height: 0,
             ticked: Instant::now(),
             started: Instant::now(),
             dirty: true,
@@ -651,6 +682,11 @@ impl State {
     }
 
     fn scroll_by(&mut self, up: isize) {
+        let up = if self.cells.list.is_empty() && self.mode != Mode::Working {
+            -up
+        } else {
+            up
+        };
         let max = self.total.saturating_sub(self.page);
         self.scroll = if up >= 0 {
             (self.scroll + up.unsigned_abs()).min(max)
@@ -703,12 +739,22 @@ impl State {
             return;
         };
         let idle = matches!(app.mode, crate::app::Mode::Normal)
+            && app.filter.is_empty()
             && !(app.tab == crate::app::Tab::Audit && app.audit.focus_records);
         if k.code == KeyCode::Esc && idle {
             self.overlay = false;
             return;
         }
         app.key(k.code, k.modifiers);
+        // Batched or repeated keystrokes cannot accept a destructive change
+        // before its review has actually been drawn. This also covers a
+        // second queued proposal from the local model picker.
+        if matches!(
+            app.mode,
+            crate::app::Mode::Confirm(_) | crate::app::Mode::ConfirmPurge(_)
+        ) {
+            self.settings_visible = false;
+        }
         if app.quit {
             app.quit = false;
             self.overlay = false;
@@ -834,12 +880,13 @@ impl State {
     /// until the viewport or a clipboard selection asks for a range.
     fn transcript(&mut self, width: usize, now: Instant) -> TranscriptLayout {
         let mut leading = Vec::new();
-        if self.cells.is_empty() && self.mode != Mode::Working {
-            leading = view::welcome(self);
+        if self.cells.list.is_empty() && self.mode != Mode::Working {
+            leading = view::welcome(self, width);
         }
         let cell_rows = self.cells.prepare_rows(width, self.details);
         let mut trailing = Vec::new();
         if self.mode == Mode::Working
+            && !self.answering
             && let Some(text) = self.feed.status_text(now)
         {
             trailing.push(Line::default());
@@ -924,9 +971,22 @@ impl State {
                 }
             }
             Msg::Lines(lines) => self.cells.lines(&lines.join("\n")),
-            Msg::Text(text) => {
-                self.question = Some(safe(text.trim_end()));
-                self.cells.text(&text);
+            Msg::Text(text) => self.cells.text(&text),
+            Msg::Preview(summary, report) => {
+                self.summary = summary;
+                self.panel.preview(report);
+            }
+            Msg::Approval(question, id) => {
+                self.question = Some(safe(question.trim()));
+                self.approve = false;
+                self.review = Default::default();
+                self.cells.awaiting(id.as_deref());
+            }
+            Msg::Decision(approved) => {
+                self.question = None;
+                self.review = Default::default();
+                self.approve = false;
+                self.cells.decided(approved);
             }
             Msg::Diff(text) => self.cells.diff(&text),
             Msg::Entry(e) => {
@@ -939,6 +999,9 @@ impl State {
                 self.cells.stream(&ev);
             }
             Msg::Begin => {
+                if self.cells.list.is_empty() {
+                    self.scroll = 0;
+                }
                 self.feed.begin(Instant::now());
                 self.cells.begin();
                 self.mode = Mode::Working;
@@ -990,36 +1053,7 @@ impl State {
         self.dirty = true;
         // Permission questions take precedence over all review/edit overlays.
         if self.answering {
-            let Event::Key(k) = ev else {
-                return;
-            };
-            if k.kind == KeyEventKind::Release {
-                return;
-            }
-            self.input_epoch = self.input_epoch.wrapping_add(1);
-            let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
-            // The approval dialog: No is the default; Enter answers.
-            match k.code {
-                KeyCode::Up | KeyCode::Down | KeyCode::Left | KeyCode::Right | KeyCode::Tab => {
-                    self.approve = !self.approve;
-                }
-                KeyCode::Char('y' | 'Y') if !ctrl => self.approve = true,
-                KeyCode::Char('n' | 'N') if !ctrl => self.approve = false,
-                KeyCode::Enter => {
-                    let answer = if self.approve { "y" } else { "n" };
-                    self.approve = false;
-                    (self.hooks.line)(answer.to_owned());
-                }
-                KeyCode::Esc => {
-                    self.approve = false;
-                    (self.hooks.line)("n".to_owned());
-                }
-                _ if ctrl && matches!(k.code, KeyCode::Char('c' | 'C')) => {
-                    let outcome = self.editor.key(k);
-                    self.outcome(outcome, tty);
-                }
-                _ => {}
-            }
+            self.approval_event(ev, tty);
             return;
         }
         if self.plan.active() {
@@ -1038,6 +1072,12 @@ impl State {
             return;
         }
         if self.overlay {
+            if let Event::Resize(..) = ev {
+                self.settings_visible = false;
+            }
+            if !self.settings_visible && !matches!(&ev, Event::Key(k) if k.code == KeyCode::Esc) {
+                return;
+            }
             self.input_epoch = self.input_epoch.wrapping_add(1);
             match ev {
                 Event::Key(k) if k.kind != KeyEventKind::Release => self.overlay_key(k),
@@ -1267,6 +1307,8 @@ impl State {
                 self.help_scroll = 0;
             }
             KeyCode::F(2) => self.open_settings(None),
+            KeyCode::F(7) => self.panel.toggle_privacy(),
+            KeyCode::Esc if self.panel.full_width => self.panel.close(),
             KeyCode::Char('o' | 'O') if ctrl => {
                 if !self.panel.toggle_privacy_details() {
                     self.details = !self.details;
@@ -1754,10 +1796,10 @@ mod tests {
         let rows: Vec<&str> = out.lines().collect();
         assert!(rows[0].contains("DECLASS  /"), "{out}");
         assert!(
-            rows[1].contains("hybrid · frontier glm-5.3-flash · local omlx-coding"),
+            rows[1].contains("Cloud glm-5.3-flash · Local omlx-coding"),
             "{out}"
         );
-        assert!(rows[1].contains("privacy boundary active"), "{out}");
+        assert!(rows[1].contains("Hybrid · Privacy on"), "{out}");
         assert!(
             out.contains("What are we working on?"),
             "the welcome: {out}"
@@ -2091,21 +2133,144 @@ mod tests {
         assert_eq!(out.matches("Done.").count(), 2, "{out}");
     }
 
+    fn request_edit(s: &mut State, content: &str) {
+        s.message(Msg::Begin);
+        s.message(Msg::Entry(Box::new(Entry::Item {
+            item: Item::Assistant {
+                text: String::new(),
+                reasoning: None,
+                replay: None,
+                tool_calls: vec![
+                    call(
+                        "first",
+                        "write_file",
+                        serde_json::json!({"path":"main.rs","content":"other change"}),
+                    ),
+                    call(
+                        "second",
+                        "write_file",
+                        serde_json::json!({"path":"main.rs","content":content}),
+                    ),
+                ],
+            },
+        })));
+        s.message(Msg::Approval(
+            "write_file: main.rs".into(),
+            Some("second".into()),
+        ));
+        s.answering = true;
+    }
+
+    #[test]
+    fn review_scrolls_the_exact_proposed_write_and_a_denial_is_final() {
+        let (mut s, _, sent) = state();
+        let mut tty = tempfile::tempfile().unwrap();
+        request_edit(
+            &mut s,
+            &format!("first line\n{}last line", "more\n".repeat(96)),
+        );
+        let initial = screen(&mut s, 64, 18);
+        assert!(
+            initial.contains("+ first line") && initial.contains("Full file write"),
+            "{initial}"
+        );
+        assert!(!initial.contains("other change"));
+        s.event(key(KeyCode::End), &mut tty);
+        let bottom = screen(&mut s, 64, 18);
+        assert!(bottom.contains("+ last line"), "{bottom}");
+        s.event(key(KeyCode::Char('y')), &mut tty);
+        s.event(Event::Resize(36, 9), &mut tty);
+        screen(&mut s, 36, 9);
+        s.event(key(KeyCode::Char('y')), &mut tty);
+        s.event(key(KeyCode::Enter), &mut tty);
+        assert_eq!(*sent.lock().unwrap(), ["n"]);
+        s.message(Msg::Decision(false));
+        s.answering = false;
+        s.message(Msg::Entry(Box::new(Entry::Item {
+            item: Item::ToolResult {
+                call_id: "second".into(),
+                content: "error: retry instructions".into(),
+            },
+        })));
+        let after = screen(&mut s, 80, 24);
+        assert!(after.contains("Denied · action not run"), "{after}");
+        assert!(!after.contains("retry instructions") && !after.contains("first line"));
+    }
+
+    #[test]
+    fn approval_cannot_disclose_held_edits_or_confuse_reused_ids() {
+        let (mut s, _, _) = state();
+        s.cells.set_held(Arc::new(|_| true));
+        request_edit(&mut s, "PRIVATE_TEST_VALUE");
+        let out = screen(&mut s, 80, 24);
+        assert!(
+            out.contains("preview withheld") && !out.contains("PRIVATE_TEST_VALUE"),
+            "{out}"
+        );
+        s.message(Msg::Decision(false));
+        request_edit(&mut s, "OTHER_TEST_VALUE");
+        assert!(s.cells.preview().is_none());
+    }
+
+    #[test]
+    fn privacy_shortcut_preserves_the_composer_and_honors_available_space() {
+        let (mut s, _, _) = state();
+        let mut tty = tempfile::tempfile().unwrap();
+        s.message(Msg::Status(Status {
+            mode: "top clearance".into(),
+            local_location: Some("Loopback"),
+            ..status()
+        }));
+        s.message(Msg::Mode(Mode::Prompt));
+        s.message(Msg::Preview(
+            vec![("Policy".into(), "Offline".into())],
+            "Privacy\nPolicy details".into(),
+        ));
+        type_text(&mut s, "finish later", &mut tty);
+        for (width, height) in [(64, 18), (80, 24), (140, 36)] {
+            let home = screen(&mut s, width, height);
+            assert!(
+                home.contains("Local only · Cloud off") && home.contains("Loopback"),
+                "{home}"
+            );
+            s.event(key(KeyCode::F(7)), &mut tty);
+            let out = screen(&mut s, width, height);
+            assert!(out.contains("Policy details"), "{out}");
+            assert_eq!(s.panel.full_width, width < 88);
+            s.event(
+                key(if width < 88 {
+                    KeyCode::Esc
+                } else {
+                    KeyCode::F(7)
+                }),
+                &mut tty,
+            );
+            assert_eq!(s.editor.buffer(), "finish later");
+            assert!(s.panel.tab.is_none());
+        }
+    }
+
     #[test]
     fn an_approval_is_a_dialog_that_defaults_to_no() {
         let (mut s, answering, sent) = state();
         let mut tty = tempfile::tempfile().unwrap();
         s.message(Msg::Mode(Mode::Working));
-        s.message(Msg::Text("commit 2 file(s): src/lib.rs, src/b.rs\n".into()));
+        s.message(Msg::Approval(
+            "commit 2 file(s): src/lib.rs, src/b.rs\n".into(),
+            None,
+        ));
         answering.store(true, Ordering::SeqCst);
         s.answering = true;
         let out = screen(&mut s, 100, 30);
         assert!(
-            out.contains("! approval") && out.contains("commit 2 file(s)"),
+            out.contains("Awaiting approval") && out.contains("commit 2 file(s)"),
             "{out}"
         );
         assert!(out.contains("› 1  No, deny"), "No is the default: {out}");
         s.event(key(KeyCode::Enter), &mut tty);
+        s.message(Msg::Decision(false));
+        s.message(Msg::Approval("commit src/lib.rs".into(), None));
+        screen(&mut s, 100, 30);
         s.event(key(KeyCode::Char('y')), &mut tty);
         s.event(key(KeyCode::Enter), &mut tty);
         assert_eq!(*sent.lock().unwrap(), ["n", "y"]);
@@ -2506,8 +2671,8 @@ mod tests {
         assert_eq!(out.matches("call c7").count(), 1, "{out}");
         assert!(out.contains("src/client.rs"), "{out}");
         assert!(out.contains("first seen .env"), "{out}");
-        assert!(out.contains("0 new details, 1 repeated"), "{out}");
-        assert!(out.contains("history is checked on every request"), "{out}");
+        assert!(out.contains("1 repeated check"), "{out}");
+        assert!(!out.contains("0 new details"), "{out}");
         if let Ok(path) = std::env::var("DECLASS_FILTER_PREVIEW") {
             std::fs::write(path, out).unwrap();
         }
@@ -2581,7 +2746,7 @@ mod tests {
         assert!(sent.lock().unwrap().is_empty(), "never sent to the session");
         let out = screen(&mut s, 100, 30);
         assert!(
-            out.contains("declass settings") && out.contains("runs: none yet"),
+            out.contains("DECLASS  /  Settings") && out.contains("runs: none yet"),
             "{out}"
         );
         s.event(key(KeyCode::Esc), &mut tty);
@@ -2591,6 +2756,45 @@ mod tests {
             screen(&mut s, 100, 30).contains("runs: none yet"),
             "F2 reopens where it was"
         );
+    }
+
+    #[test]
+    fn settings_confirmation_requires_a_visible_dialog_and_preserves_the_draft() {
+        let (mut s, _, sent) = state();
+        let mut tty = tempfile::tempfile().unwrap();
+        let d = tempfile::tempdir().unwrap();
+        let owner = d.path().join("owner.toml");
+        s.settings = Some(Settings {
+            paths: crate::Paths {
+                owner: owner.clone(),
+                project: d.path().join("project.toml"),
+                state: d.path().join("state"),
+                workspace: d.path().to_owned(),
+                policy: None,
+            },
+            services: crate::tests::services(),
+        });
+        type_text(&mut s, "draft", &mut tty);
+        s.event(key(KeyCode::F(2)), &mut tty);
+        screen(&mut s, 80, 24);
+        type_text(&mut s, "2/detect_pii", &mut tty);
+        s.event(key(KeyCode::Enter), &mut tty);
+        s.event(key(KeyCode::Enter), &mut tty);
+        // A stray key in the same batch must never approve this prompt.
+        type_text(&mut s, "y", &mut tty);
+        let out = screen(&mut s, 80, 24);
+        assert!(out.contains("confirm loosening"), "{out}");
+        s.event(Event::Resize(40, 10), &mut tty);
+        screen(&mut s, 40, 10);
+        type_text(&mut s, "y", &mut tty);
+        assert!(!owner.exists());
+        screen(&mut s, 64, 16);
+        for _ in 0..3 {
+            s.event(key(KeyCode::Esc), &mut tty);
+        }
+        assert!(!s.overlay);
+        assert_eq!(s.editor.buffer(), "draft");
+        assert!(sent.lock().unwrap().is_empty());
     }
 
     #[test]

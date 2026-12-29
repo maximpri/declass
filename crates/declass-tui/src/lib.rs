@@ -55,7 +55,7 @@ pub struct Services {
 }
 
 /// The smallest terminal the screens are laid out for (columns, rows).
-pub const MIN_SIZE: (u16, u16) = (80, 24);
+pub const MIN_SIZE: (u16, u16) = (64, 16);
 
 /// Refuses a terminal smaller than [`MIN_SIZE`], including one that reports
 /// no size at all (0x0), with a message saying what is needed.

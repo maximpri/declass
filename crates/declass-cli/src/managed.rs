@@ -39,7 +39,7 @@ enum Profile {
     RestrictedLocal,
 }
 
-struct Directory {
+pub(crate) struct Directory {
     root: File,
     system: bool,
 }
@@ -54,7 +54,7 @@ fn protected(file: &File) -> Result<()> {
 }
 
 impl Directory {
-    fn open(path: &Path, system: bool) -> Result<Option<Self>> {
+    pub(crate) fn open(path: &Path, system: bool) -> Result<Option<Self>> {
         let root: File = match rustix::fs::open(path, READ | OFlags::DIRECTORY, Mode::empty()) {
             Ok(fd) => fd.into(),
             Err(rustix::io::Errno::NOENT) if system => return Ok(None),
@@ -66,7 +66,7 @@ impl Directory {
         Ok(Some(Self { root, system }))
     }
 
-    fn read(&self, name: &str, limit: u64) -> Result<String> {
+    pub(crate) fn read(&self, name: &str, limit: u64) -> Result<String> {
         let file: File = rustix::fs::openat(&self.root, name, READ, Mode::empty())
             .with_context(|| format!("cannot open {name} safely"))?
             .into();
@@ -84,6 +84,15 @@ impl Directory {
             .with_context(|| format!("cannot read {name} as UTF-8"))?;
         ensure!(text.len() as u64 <= limit, "{name} exceeds its size limit");
         Ok(text)
+    }
+
+    pub(crate) fn restricted_identity(&self) -> Result<(String, String)> {
+        let v = self.verify()?;
+        ensure!(
+            v.profile == Profile::RestrictedLocal,
+            "restricted-local enrollment required"
+        );
+        Ok((v.trust_sha256, v.policy.meta().sha256.clone()))
     }
 
     fn verify(&self) -> Result<Verified> {
@@ -151,6 +160,18 @@ struct Verified {
     policy: Policy,
     trust_sha256: String,
     profile: Profile,
+}
+
+impl PolicySource for Directory {
+    fn load(&self) -> Result<Option<(String, PolicyMeta)>, PolicyError> {
+        let verified = self
+            .verify()
+            .map_err(|_| PolicyError::new(SYSTEM, "verification failed"))?;
+        if verified.profile != Profile::RestrictedLocal {
+            return Err(PolicyError::new(SYSTEM, "restricted-local required"));
+        }
+        Ok(Some((verified.text, verified.policy.meta().clone())))
+    }
 }
 
 fn validate(trust: &Trust, policy: &Policy) -> Result<()> {

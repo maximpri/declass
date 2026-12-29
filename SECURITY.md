@@ -1506,7 +1506,14 @@ hands it no content and that it cannot weaken or disturb a run by accident.
 | An open session tries to send after expiry | Every new network decision checks the window, records the policy digest and denies an inactive policy. In-flight requests and open tunnels can outlive the window. Stop sessions during revocation. |
 | A scan has zero reported findings despite incomplete coverage | `review.block_incomplete` blocks agent completion and repository scans on recorded coverage gaps. Configured rules cover a bounded set of languages, sizes and directories. Review exclusions independently. |
 
-**Known limits.** Protect the executable, system directory, host clock, signing keys and local
+**Separate enterprise pilot.** [The pilot](docs/ENTERPRISE.md) always requires
+the signed restricted profile, pinned installation and customer broker for
+workspace operations. Its mandatory audit sink replaces the ordinary request log.
+The trust boundary includes the host, identity agent, broker, collector, managed
+storage and model service. Active scratch can contain raw data. See the
+[assessment gates](docs/ENTERPRISE_ASSURANCE.md) before evaluating real workloads.
+
+**Known limits of the standard CLI.** Protect the executable, system directory, host clock, signing keys and local
 inference service. An absent enrollment directory on startup allows unmanaged operation.
 The minimum revision is set by device management. Monitor the expected digests independently.
 `mcp.enabled = false` prevents launching owner and plugin servers. Subscribers are called with the

@@ -19,7 +19,7 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Gauge, Paragraph, Wrap};
+use ratatui::widgets::{Gauge, Paragraph, Tabs, Wrap};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -61,6 +61,7 @@ pub(super) struct Panel {
     /// Whether the operator opened or closed the panel (else it opens itself
     /// on a wide enough screen).
     chosen: bool,
+    pub(super) full_width: bool,
     attached: Option<Attached>,
     files: Vec<ChangedFile>,
     file: usize,
@@ -89,7 +90,7 @@ impl Panel {
         policy: Policy,
         history: &[Entry],
     ) {
-        self.privacy = Default::default();
+        self.privacy.start();
         self.audit_len = 0;
         self.session_scroll = 0;
         self.recorded_requests = Default::default();
@@ -128,14 +129,37 @@ impl Panel {
         });
     }
 
+    pub(super) fn preview(&mut self, report: String) {
+        self.privacy.preview = report;
+    }
+
+    pub(super) fn toggle_privacy(&mut self) {
+        self.chosen = true;
+        self.tab = (self.tab != Some(Tab::Privacy)).then_some(Tab::Privacy);
+    }
+
+    pub(super) fn close(&mut self) {
+        self.chosen = true;
+        self.tab = None;
+        self.full_width = false;
+    }
+
+    pub(super) fn requests(&self) -> u64 {
+        self.recorded_requests.total()
+    }
+
     /// The panel's width on a screen `width` wide (0: not shown).
     pub(super) fn width(&mut self, width: u16) -> u16 {
         if !self.chosen {
             self.tab = (width >= Self::AUTO_WIDTH).then_some(self.tab.unwrap_or(Tab::Changes));
         }
+        self.full_width = width < 88 && self.tab.is_some();
         match self.tab {
             None => 0,
-            Some(_) => (width * 2 / 5).clamp(32, 90).min(width.saturating_sub(30)),
+            Some(_) if self.full_width => width,
+            Some(_) => (width.saturating_mul(2) / 5)
+                .clamp(36, 90)
+                .min(width.saturating_sub(30)),
         }
     }
 
@@ -244,22 +268,24 @@ impl Panel {
             Constraint::Min(3),
         ])
         .areas(area);
-        let mut spans = Vec::new();
-        for t in Tab::ALL {
-            if t == tab {
-                spans.push(Span::styled(
-                    format!(" {} ", t.title()),
-                    palette::accent().add_modifier(Modifier::REVERSED),
-                ));
+        let selected = Tab::ALL.iter().position(|t| *t == tab).unwrap_or_default();
+        let tabs = Tabs::new(Tab::ALL.map(|t| t.title()))
+            .select(selected)
+            .divider("│")
+            .highlight_style(palette::accent().add_modifier(Modifier::REVERSED));
+        f.render_widget(tabs, head);
+        if head.width >= 46 {
+            let extra = if self.full_width {
+                "Esc close"
             } else {
-                spans.push(Span::styled(format!(" {} ", t.title()), palette::muted()));
-            }
+                "Tab switch"
+            };
+            f.render_widget(Line::styled(extra, palette::muted()).right_aligned(), head);
         }
-        spans.push(Span::styled("  Tab / Shift-Tab", palette::muted()));
-        f.render_widget(Paragraph::new(Line::from(spans)), head);
         match tab {
             Tab::Changes => self.draw_changes(f, body),
             Tab::Privacy => {
+                self.privacy.local_only = status.mode == "top clearance";
                 self.privacy
                     .draw(f, body, self.attached.as_ref().map(|a| a.run_dir.as_path()))
             }
@@ -278,9 +304,12 @@ impl Panel {
             lines.push(Line::styled("No files changed yet.", palette::muted()));
             lines.push(Line::default());
             lines.push(Line::styled(
-                "The files declass writes appear here with their diffs. Sensitive ones are named, never shown.",
+                "Edits appear here as you work. Protected files show their names only.",
                 palette::muted(),
             ));
+            lines.push(Line::default());
+            lines.push(Line::styled("F7   Inspect privacy", palette::accent()));
+            lines.push(Line::styled("Tab  Switch panels", palette::muted()));
             f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), area);
             return;
         }
@@ -480,7 +509,16 @@ fn draw_session(f: &mut Frame<'_>, area: Rect, s: &Status, scroll: &mut usize) {
     gauge(
         f,
         budget,
-        format!("frontier requests  {} of {}", s.requests, s.budget_requests),
+        format!(
+            "{} requests  {} of {}",
+            if s.mode == "top clearance" {
+                "local model"
+            } else {
+                "frontier"
+            },
+            s.requests,
+            s.budget_requests
+        ),
         request_ratio,
     );
     let time_ratio = if s.budget_minutes > 0 {
@@ -513,10 +551,20 @@ fn draw_session(f: &mut Frame<'_>, area: Rect, s: &Status, scroll: &mut usize) {
     lines.extend(vec![
         row("session", s.session.clone()),
         row("mode", s.mode.clone()),
-        row("frontier", s.frontier.clone()),
+        row(
+            "frontier",
+            if s.mode == "top clearance" {
+                "off".into()
+            } else {
+                crate::term::safe(&s.frontier)
+            },
+        ),
         row(
             "local model",
-            s.local.clone().unwrap_or_else(|| "none".into()),
+            s.local
+                .as_deref()
+                .map(crate::term::safe)
+                .unwrap_or_else(|| "none".into()),
         ),
         Line::default(),
         row("turns", s.turns.to_string()),

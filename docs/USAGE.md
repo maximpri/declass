@@ -11,7 +11,7 @@ overview and evaluation procedure, see [the security guide](SECURE_BY_DESIGN.md)
 
 ## Commands
 
-Before setup or running a model, [grant the destinations you trust](#outbound-network-policy).
+During setup or before running a model, [grant the destinations you trust](#outbound-network-policy).
 Connections are denied by default, including after an upgrade.
 
 ```sh
@@ -399,28 +399,12 @@ give a task, declass works on it with its tools (each step shows as a progress l
 with declass's reply, a question for you, or a finished task; your next message continues with
 everything said and done so far.
 
-```text
-  DECLASS  /  billing                        F1 help · Ctrl-O details · Tab panel · F2 settings
-  hybrid · frontier glm-5.3-flash · local omlx-coding · privacy boundary active
-                                                        │  Changes  Privacy  Session   Tab / ⇧Tab
-  › you                                                 │ 1 file(s)  +3 −1
-  │ The CSV export drops the last row. Fix it.          │ › ● src/export.rs  +3 −1
-                                                        │ ──────────────────────────────────
-  ● read  src/export.rs                                 │ 41 - for i in 0..rows.len() - 1 {
-    │ src/export.rs (lines 1-120 of 120)                │ 41 + for i in 0..rows.len() {
-    … 118 more lines · Ctrl-O                           │
-  ● read  data/customers.csv · done  ◦ sensitive: raw content held; filtered view prepared
-                                                        │
-  ● edit  src/export.rs  ◦ +1 −1                        │
-    - for i in 0..rows.len() - 1 {                      │
-    + for i in 0..rows.len() {                          │
-  ✓ done                                                │
-    The loop stopped one row early; it reads to the end, with a test.
-╭ Message declass ──────────────────────────────────────────────────────────────────────────────╮
-│ Describe a task or ask a question · @ names a file · / for commands…                        │
-╰ Enter send · Alt-Enter new line · @ file · / commands ─────────────────────────────────────╯
- DONE  │ turn 1 · 5 of 1500 requests · 42.1k in · 1.2k out                             F1 help
-```
+![Declass workspace with the configured model endpoint, network settings and shortcuts](assets/workspace.png)
+
+Before sending the first message, check the destination and policy exceptions. **F7** opens
+the offline policy preview. Use `/privacy` for the complete file list and rules. The preview
+classifies paths from metadata. Content checks happen when Declass uses a file.
+A loopback label describes the configured address. A proxy or tunnel can forward traffic.
 
 - **The screen.** The header: the workspace, the mode, the frontier and local models, and whether
   the privacy boundary is active (in passthrough, a red warning says it is off). The conversation,
@@ -434,10 +418,10 @@ everything said and done so far.
   edit with its diff (a sensitive or protected file is named, never shown, however the path is
   spelled), what the boundary withheld (`◦`), and
   how each turn ended (`✓ done`, a question, a stop). While declass works a line under the conversation
-  shows the turn's time, its frontier requests so far and what runs now. It follows new output; PgUp/PgDn or the
+  shows elapsed time, requests in the current turn and the active operation. It follows new output; PgUp/PgDn or the
   mouse wheel scroll back (it stays put and shows how many rows are below; Ctrl-End on empty input returns).
   The status line's badge says READY, WORKING, DONE, YOUR ANSWER, STOPPED or FAILED, beside the
-  turn, the frontier requests against the session's limit and the tokens. The side panel (Tab / Shift-Tab cycle
+  turn, cumulative model requests against the session limit and token usage. The side panel (Tab / Shift-Tab cycle
   its tabs; Ctrl-T also cycles through closed; it opens by itself on a window 110 columns or wider):
   **Changes** lists the files the session changed with added/removed line counts above the selected
   file's diff (Ctrl-↑ ↓ pick a file, Ctrl-PgUp/PgDn scroll the diff); files that are sensitive, or
@@ -488,6 +472,7 @@ everything said and done so far.
   | Ctrl-End with empty input | return to the latest conversation output |
   | Ctrl-O | unfold tool results; in Privacy, show summary / full record |
   | Ctrl-T | cycle Changes, Privacy, Session, closed |
+  | F7 | toggle Privacy in the conversation. Below 88 columns, Esc closes the full-width panel and keeps your draft. |
   | Ctrl-↑ / Ctrl-↓, Ctrl-PgUp / Ctrl-PgDn | select a changed file or privacy event; scroll its details |
   | F2 / F1 | settings / scrollable shortcut help |
   | Mouse click / drag | position the input cursor / select text in the input or conversation; Ctrl-C copies |
@@ -574,9 +559,16 @@ everything said and done so far.
   another request). A request is charged before dispatch. Interruption or a restart cannot
   refund it. Local work and retries share the turn deadline. A turn stopped by a limit
   leaves the session open. A used-up session limit
-  ends it until the limit is raised. `oversight.approve` and commits ask in a
-  dialog (No is the default; ↑↓ or y/n, Enter answers, Esc denies); with approval on, a session
-  needs a terminal.
+  ends it until the limit is raised.
+- **Review an action.** The dialog shows the tool, the applicable rule and the target.
+  A proposed edit shows the old and new fragments. A whole-file write shows the proposed
+  contents. Protected content stays hidden. Use PgUp/PgDn, Home/End or the mouse wheel
+  to inspect the proposal. **Enter defaults to denial**. Select with ↑↓ or y/n, then press
+  Enter to confirm. Esc denies the action. Approval applies once. F7 shows recorded decisions.
+  Approval requires a terminal.
+
+  ![Reviewing a proposed replacement with Deny selected](assets/approval.png)
+
 - **Memory.** Every command, MCP server and language server Declass starts is held to
   `limits.process_memory_mb` per process and `limits.command_memory_mb` for all of a command's
   processes together (defaults: an eighth and a quarter of this machine's memory, counting
@@ -598,13 +590,26 @@ before; `--quiet` turns the progress off.
 
 ### Workspace settings
 
-**Settings, inside the workspace.** F2 or `/settings` (or `/models`, `/sensitivity`, `/ip`,
-`/limits`, `/data`, `/audit`, `/runs` for one screen) opens seven screens over the conversation;
-Esc (or `q`) comes back. Models (frontier and local settings, with `declass doctor` offline; `o` adds
-the checks of `declass doctor --online`: connection, context window, and the short built-in prompts
-of the cache and vision checks; `l` looks for local servers on loopback (the preset ports and the ports
-local runtimes listen on, as bootstrap does) and `[` `]` `u` point the local role at one; `c` runs the
-cache-reuse probe, two identical short requests to the local model, only when pressed), Sensitivity
+**Settings, inside the workspace.** Press F2 or run `/settings`. Use Tab and Shift-Tab to
+switch screens or press a number from 1 to 7. The minimum size is 64 columns by 16 rows.
+The conversation and draft stay open behind Settings. Press Esc or `q` to return.
+
+On Models, Sensitivity, Limits and Data, press **/** and type part of a key or description.
+Select with ↑↓. Press Enter to keep the results, then Enter again to edit the selected value.
+Esc cancels editing or clears the filter. Scroll the selected setting with ←→.
+In a confirmation dialog, use ↑↓ or PgUp/PgDn to review the full policy difference or
+every run listed for deletion before confirming.
+
+![The Limits tab filtered by approval with the effective owner rule selected](assets/settings.png)
+
+**Models** starts with offline checks. Scroll the report with J/K. Press `o` to send online
+diagnostics, including short cache and vision prompts. Press `l` to list models anonymously
+on configured, authorized loopback ports. Use `[` and `]` to pick a model and `u` to propose
+it for the local role. Use `declass setup` to review additional port permissions.
+Press `c` to send two short identical prompts for a cache check.
+
+**Other screens.** Open a tab directly with `/models`, `/sensitivity`, `/ip`, `/limits`,
+`/data`, `/audit` or `/runs`. The remaining screens cover Sensitivity
 (globs, detectors, custom detector patterns, raw-output commands, secret sinks, bulky thresholds;
 `t` tests a path — sensitive or not and which pattern matched — and `s` tests sample text, showing
 what the detectors and your patterns would replace), IP levels (the workspace tree as git sees it,
@@ -734,9 +739,21 @@ Only destinations common to the applicable ceiling and owner list can be used.
 servers, in sessions, diagnostic probes and live extension checks.
 
 **Upgrade step.** Every channel starts with an empty list, including on existing installations.
-Grant each destination in the owner config before setup, discovery or a run. The CLI needs
+Grant each destination in interactive setup or the owner config before connecting. The CLI needs
 `--confirm` to add grants. Each list replaces its previous value. A repository cannot grant
-access. Restart open sessions after a change. Review the settings with `declass privacy`.
+access. Review the settings with `declass privacy`.
+
+On unmanaged devices, the next outbound policy check reads the current owner lists.
+Removing a grant blocks new decisions for that destination. Existing streams and requests
+already in progress can continue. Invalid owner configuration blocks new connections.
+Other restrictions, including server trust and tool availability, still apply. Managed
+sessions keep their startup policy and require a restart to pick up policy changes.
+
+For built-in API key providers, setup shows the provider's exact host and port before
+requesting a missing grant. Press **y** to save it and continue to key entry or model
+discovery. Setup retries a transient cloud connection or server failure once. Press **Esc**
+to cancel a pending retry or **r** to refresh the model list after a request finishes.
+Press **r** in the provider or server list to pick up external grant changes.
 
 For example, this owner config grants just a local Ollama server and the OpenAI API.
 ChatGPT sign-in and token refresh also require `auth.openai.com:443` in the frontier list.
@@ -1156,8 +1173,13 @@ declass config set --project images.to_frontier '"never"' # default; "public" al
 
 ### Local-model setup
 
-**Getting a local model.** `declass setup` probes the local preset ports on `127.0.0.1`, reads
-each server's model list (`/v1/models`, or `/engines/v1/models` for Docker Model Runner), and offers
+![The Declass setup screen with Local only selected, the privacy, models and review steps, and local, cloud and network status](assets/setup.png)
+
+*Captured from interactive setup with a test server and a synthetic provider key.*
+
+**Getting a local model.** The interactive `declass setup` automatically checks the
+`127.0.0.1:port` entries in `network.local.allow`, including custom ports. It reads
+each authorized server's model list (`/v1/models`, or `/engines/v1/models` for Docker Model Runner), and offers
 the served text/chat models. Its defaults cover Ollama (11434), LM Studio (1234), llama.cpp (8080,
 and 9931 for builds since October 2026), LocalAI, MLX and TensorFold (8080), vLLM and oMLX (8000),
 SGLang (30000), LMDeploy (23333), Docker Model Runner (12434), Lemonade (13305), exo (52415),
@@ -1166,16 +1188,44 @@ mlx-serve (11234), TabbyAPI (5000), Jan Desktop (1337), Jan CLI (6767), GPT4All 
 
 Setup also finds a runtime on a port it chose itself (`--port`). It lists processes (`ps`),
 recognises local model runtimes by their executables, asks the OS which loopback ports those
-processes listen on (`lsof` on macOS, `ss` on Linux), and probes those ports too, naming each server
-after its process. Command lines are read only to recognise a runtime and are never kept. A
+processes listen on (`lsof` on macOS, `ss` on Linux), and shows listeners that need permission
+separately from servers that returned a list. Command lines are read only to recognise a runtime and are never kept. A
 runtime that runs without serving, such as LM Studio with its server off, is named with how to start
 it. A server that answers HTTP 401 or 403 is listed as needing an API key. On a default port, it
 must refuse with a JSON error, as model APIs do, so other services on those ports don't show up.
 
-`DECLASS_LOCAL_PORTS` replaces the port list and turns off the process scan. Alternatively,
+Interactive setup also checks filenames under the default Ollama, LM Studio and oMLX
+model directories in your home directory. These hints can help you find installed models
+when a server is offline. Files on disk and unchecked presets are never offered as verified
+models. Press **r** after starting a server. Setup does not scan the LAN.
+
+**Saved servers.** Setup shows your configured local endpoint and model first, including
+LAN servers. A saved entry describes your configuration. Select it to review access.
+When a grant is missing, setup shows the exact host and port before contacting the server.
+You can also choose a detected listener, select a common port or enter a custom URL.
+
+Verify the destination and press **y** on the permission screen to add it to
+`network.local.allow`. This persistent grant covers every path and service on that host
+and port. Declass records the change and continues setup with your choices intact.
+Cancelling setup leaves the approved permission in place. The permission review is
+read-only under managed policy. **Enter** cannot grant access.
+
+Select the saved URL to reuse its configured credential. If the saved key has no
+verified endpoint binding, setup prompts for a replacement before listing models.
+Enter a key or the name of an environment variable prefixed with `$`, such as
+`$OMLX_API_KEY` for oMLX. The variable must be set in the shell that starts Declass.
+Review the URL and key source before saving. Only the variable name goes into the config.
+An IP and its DNS name require separate grants even when they reach the same server.
+Remote model trust and plain HTTP each require explicit approval before listing.
+Plain HTTP exposes credentials and content on the network. Prefer HTTPS or a loopback
+SSH tunnel. Saving the HTTP exception affects all allowlisted local servers.
+
+`DECLASS_LOCAL_PORTS` restricts checks to the listed ports, disables process and model
+directory inspection and grants no permissions. Alternatively,
 `declass setup --local-url URL` selects a custom endpoint. A remote local endpoint
-must pass Declass's allowlist and transport checks before discovery contacts it. Jan and LiteLLM
-can use `JAN_API_KEY` and `LITELLM_API_KEY`; only their variable names are saved. Model discovery
+must pass Declass's allowlist and transport checks before discovery contacts it. Interactive
+discovery does not attach API keys. If a server requires one, choose it and enter a variable
+such as `$JAN_API_KEY` or `$LITELLM_API_KEY`. Only the variable name is saved. Model discovery
 does not download, load or test a model.
 
 With no `local.base_url` in your user config, `declass run` also looks for a server on this machine
@@ -1184,25 +1234,36 @@ offer (saying so, and recording it in the run). With several, or none, it prints
 `declass config set` commands and stops. It never writes configuration: `declass config preset <name>`
 does that, through the same `--confirm` and audit path as any endpoint change.
 
-**Setup screen.** Declass has no default models: `frontier.*` and `local.*` start empty, and a
-run or session without a cloud model stops with "no cloud model is set up" before it looks for a
-local server or records anything (so does one whose key variable is not set, naming it). The first
-`declass` in a terminal opens the setup screen (so does `declass setup` without options): it lists
-the cloud providers, marking those
-whose API key is in your environment and offering a ChatGPT plan sign-in in the browser, then the
-models on servers it finds on this machine, or a server at an address you type (a non-loopback host
-and plain HTTP are each confirmed separately before it is contacted). Where a key is asked for,
-type `$NAME` for an environment variable (only its name is saved) or paste the key itself: Declass
-writes a pasted key to an owner-only file under `credentials/<role>/<endpoint hash>/`
-next to its config. Each save gets a new slot. The configuration identifies the slot and
-never holds the key. A server that answers 401 asks for
-its key again, and a model the server serves but does not list can be typed. A review shows who
-receives what; nothing is saved before it. Choosing no cloud model makes every session local-only
-(`clearance.required = "top"`). Choosing one later on the setup screen lifts that again: its review
-says so, and saving then takes `y` instead of Enter. Choosing no local model sets `local.enabled =
-false`. You can't skip both. A review too long for the terminal scrolls, and is saved only once all
-of it is on screen at once. `declass setup --provider … --yes` remains for scripts; it leaves
-`clearance.required` as it is.
+**Setup screen.** Declass has no default models. The first interactive `declass`
+session and `declass setup` without options open a privacy chooser.
+
+- **Local only** goes directly to local models. The selected model handles your
+  code and protected files. Saving sets `clearance.required = "top"`.
+- **Protected hybrid** lists cloud providers with available credentials first.
+  You can also sign in with a ChatGPT plan in a browser. Choose a cloud model,
+  then a local model. Skipping the local model sets `local.enabled = false`.
+  If you previously saved local-only mode, lifting it requires **y** on the
+  model review. Setup cannot lift a project or managed requirement.
+- **Managed enterprise** shows how to check a separately enrolled installation.
+  The standard CLI cannot enroll a device.
+
+Use **↑↓** to move, **Enter** to choose and **Esc** to return. **Home** and **End**
+jump to either end of a list. **Page Up** and **Page Down** move through longer
+lists. Press **r** to refresh the privacy or provider screens. Press **q** outside
+a text field to quit.
+
+You can type a custom server URL. Setup asks separately before contacting a
+non-loopback host and before sending data over plain HTTP to that host. Enter
+`$NAME` to use an environment variable or paste a key. Declass stores a pasted
+key in an owner-only file under `credentials/<role>/<endpoint hash>/` next to
+its config. Each save uses a new slot. The configuration identifies the slot
+and never holds the key. A 401 response prompts for credentials. You can also
+type a model name the server supports but does not list.
+
+The final review shows who receives what. You must choose at least one model.
+You can scroll a long review, but saving requires the entire review to fit on
+screen at once. For scripts, `declass setup --provider … --yes` leaves
+`clearance.required` unchanged.
 
 ### Upgrade existing credentials and sessions
 

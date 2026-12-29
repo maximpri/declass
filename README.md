@@ -32,6 +32,11 @@ review finds a confirmed high-severity issue or has incomplete coverage.
 For a pilot with synthetic data, [compare six alternatives and review the acceptance tests](docs/SECURITY_COMPARISON.md).
 Device management, model hosting and independent log retention remain the operator's responsibility.
 
+The separate [Declass Enterprise pilot](docs/ENTERPRISE.md) requires enrollment,
+customer identity and signed audit receipts. It supports on-device inference and
+commit-bound scans. Use synthetic data only. See the [assessment gates](docs/ENTERPRISE_ASSURANCE.md)
+before considering regulated use.
+
 ## Install
 
 On macOS or Linux with ARM64 or x86-64, run the installer in a terminal.
@@ -82,7 +87,7 @@ For [CI and GitHub code scanning](docs/OPERATIONS.md#sarif-for-code-scanning), u
 
 ## Quick start
 
-Declass denies outbound connections until you grant exact destinations. This also applies to existing installations and loopback servers. Before setup, grant the endpoints you use. For example, for Ollama on this machine and an OpenAI API key, run the following in your project directory. Each command replaces the corresponding list.
+Declass denies outbound connections until you grant exact destinations. This also applies to existing installations and loopback servers. Interactive setup can grant one exact destination at a time for a local server or a built-in cloud API key provider. Review the host and port, press **y** to save the permission and continue in the same screen. The permission persists even if you cancel setup. You can also grant endpoints before setup. For example, for Ollama on this machine and an OpenAI API key, run the following in your project directory. Each command replaces the corresponding list.
 
 ```sh
 declass config set network.local.allow '["127.0.0.1:11434"]' --confirm
@@ -97,7 +102,11 @@ Start a session in your project directory.
 declass
 ```
 
-Declass has no default models and sends nothing until you choose them. The first time, it opens a setup screen: it shows which provider keys are available and lists model servers on your machine, you pick the cloud model and the local model (or a server elsewhere on your network), review, and save. `declass setup` opens it again. If you don't have a local model yet, install [Ollama](https://ollama.com) and pull one (for example `ollama pull qwen3:8b`), then run `declass doctor --online` to check its context window is big enough.
+Choose **Protected hybrid** for a cloud coding model with local file review, or **Local only** to skip cloud setup. **Managed enterprise** shows how to check a separately enrolled device. Press **↑↓** to move, **Enter** to choose and **r** to rescan or refresh the current model list. If the cloud catalog is unavailable, setup marks the preset as unverified. For API key providers you can also enter an exact model ID from your plan. Run `declass setup` to return later.
+
+Setup lists models automatically on authorized loopback ports. A detected runtime may need permission before it can list models. Verify the service and port, then press **y** on the separate permission review to add that destination. Setup immediately checks the authorized port. Model choices are saved only after their own review.
+
+If you need a local server, install [Ollama](https://ollama.com) and pull a model such as `ollama pull qwen3:8b`. After setup, run `declass doctor --online` to check its context window.
 
 You can also sign in with a ChatGPT Plus or Pro plan. Run these commands in a terminal before starting your session.
 
@@ -198,7 +207,9 @@ interface_only = ["src/pricing/**"]    # the cloud model sees signatures, not bo
 sealed = ["src/risk_model/**"]         # the cloud model only knows the files exist
 ```
 
-Every session also has a cap on frontier requests, and F2 opens the settings. Declass works with MCP servers, language servers, web search and `SKILL.md` skills, all behind the same checks. [Usage guide](docs/USAGE.md)
+Press **F7** to inspect privacy decisions. **F2** opens settings, where **/** filters the current table. [See the workspace](docs/assets/workspace.png) and [review an edit](docs/assets/approval.png).
+
+Each session has a request budget. Declass works with MCP servers, language servers, web search and `SKILL.md` skills, all behind the same checks. [Usage guide](docs/USAGE.md)
 
 ## Models
 

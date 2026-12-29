@@ -1,0 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Pilot compatibility bounds. Resolve, audit and hash-lock in the customer build.
+PyJWT[crypto]>=2.12.1,<3
+cryptography>=46.0.4

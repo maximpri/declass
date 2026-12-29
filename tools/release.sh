@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Builds a signed release of `declass` from a clean checkout.
+# Builds a signed release of `declass` or `declass-enterprise` from a clean checkout.
 #
-#   tools/release.sh <version> --key <ssh signing key> [--apple-identity ID] [--out DIR]
+#   tools/release.sh <version> --key <ssh signing key> [--enterprise] [--apple-identity ID] [--out DIR]
 #
 # <version> must equal the workspace version in Cargo.toml. The key is the
 # operator's SSH signing key (private key, or its public key while the private
@@ -18,7 +18,7 @@
 # host target; licenses and vendored source; SBOM; BUILDINFO.txt (version, commit,
 # toolchain); SHA256SUMS over every file; SHA256SUMS.sig, a detached SSH
 # signature (`ssh-keygen -Y sign`, namespace declass-release). Output:
-# dist/declass-<version>/ unless --out is given. Check with tools/verify-release.sh.
+# dist/<product>-<version>/ unless --out is given. Check with tools/verify-release.sh.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 repo=$(pwd -P)
@@ -32,11 +32,16 @@ usage() {
 }
 
 version=""
+product=declass
 key="${DECLASS_RELEASE_KEY:-}"
 apple_identity=""
 out=""
 while [ $# -gt 0 ]; do
     case "$1" in
+    --enterprise)
+        product=declass-enterprise
+        shift
+        ;;
     -h | --help)
         usage
         exit 0
@@ -95,8 +100,9 @@ if [ -n "$apple_identity" ]; then
     *-apple-darwin) ;;
     *) die "--apple-identity signs macOS builds; this host builds $target" ;;
     esac
-    command -v codesign >/dev/null && command -v security >/dev/null ||
+    if ! command -v codesign >/dev/null || ! command -v security >/dev/null; then
         die "Apple signing needs codesign and security (Xcode command-line tools)"
+    fi
     while IFS= read -r line; do
         [[ "$line" =~ ^\ *[0-9]+\)\ ([0-9A-F]{40})\ \"(.*)\"$ ]] || continue
         if [ "${BASH_REMATCH[1]}" = "$apple_identity" ] || [ "${BASH_REMATCH[2]}" = "$apple_identity" ]; then
@@ -117,11 +123,14 @@ fi
     die "the working tree has uncommitted changes; release from a clean commit"
 commit=$(git rev-parse HEAD)
 
-out="${out:-dist/declass-$version}"
+out="${out:-dist/$product-$version}"
 [ ! -e "$out" ] || die "$out already exists"
 
 echo "== gate"
 tools/gate.sh
+if [ "$product" = declass-enterprise ]; then
+    tools/enterprise/check.sh
+fi
 
 echo "== build ($target)"
 # DECLASS_RELEASE_BUILD marks the binary as a release build (`declass doctor` then
@@ -130,7 +139,7 @@ echo "== build ($target)"
 # by this machine's directories (which include the operator's home).
 cargo_home="${CARGO_HOME:-$HOME/.cargo}"
 export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }--remap-path-prefix=$repo=/src --remap-path-prefix=$cargo_home=/cargo"
-DECLASS_RELEASE_BUILD=1 cargo build --release --locked -p declass-cli --bin declass --target "$target"
+DECLASS_RELEASE_BUILD=1 cargo build --release --locked -p declass-cli --bin "$product" --target "$target"
 target_dir=$(cargo metadata --format-version 1 --no-deps --offline |
     sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')
 [ -n "$target_dir" ] || die "cannot find cargo's target directory"
@@ -140,8 +149,8 @@ SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
 mkdir -p "$out"
 echo "== corresponding source"
 tools/source-release.sh "$out/declass-$version-source.tar.gz"
-binary="declass-$version-$target"
-cp "$target_dir/$target/release/declass" "$out/$binary"
+binary="$product-$version-$target"
+cp "$target_dir/$target/release/$product" "$out/$binary"
 
 # Signing changes the binary's bytes, so it comes before the checksums.
 apple_signature=none
@@ -153,22 +162,25 @@ if [ -n "$apple_name" ]; then
     grep -qxF "Authority=$apple_name" <<<"$details" || die "the binary's signature is not by $apple_name"
     grep -q '^Timestamp=' <<<"$details" || die "the binary's signature has no secure timestamp"
     grep -q '^CodeDirectory .*flags=.*(runtime)' <<<"$details" || die "the binary's signature lacks the hardened runtime"
-    [ "$("$out/$binary" --version)" = "declass $version" ] || die "the signed binary does not run"
+    [ "$("$out/$binary" --version)" = "$product $version" ] || die "the signed binary does not run"
     apple_signature="$apple_name (hardened runtime, secure timestamp)"
 fi
 
 echo "== SBOM"
 tools/sbom.sh --target "$target" --out "$out/declass-$version.cdx.json"
+if [ "$product" = declass-enterprise ]; then
+    python3 -B tools/enterprise/inventory.py > "$out/ENTERPRISE.json"
+fi
 
 cat >"$out/BUILDINFO.txt" <<INFO
-declass $version
+$product $version
 commit $commit
 target $target
 $(rustc -V)
 $(cargo -V)
 source_date_epoch $SOURCE_DATE_EPOCH
 apple_signature $apple_signature
-built with: RUSTFLAGS='--remap-path-prefix=<source>=/src --remap-path-prefix=<cargo home>=/cargo' DECLASS_RELEASE_BUILD=1 cargo build --release --locked -p declass-cli --bin declass --target $target
+built with: RUSTFLAGS='--remap-path-prefix=<source>=/src --remap-path-prefix=<cargo home>=/cargo' DECLASS_RELEASE_BUILD=1 cargo build --release --locked -p declass-cli --bin $product --target $target
 INFO
 
 echo "== licenses"
@@ -176,7 +188,7 @@ cp LICENSE NOTICE LICENSES.md "$out/"
 cp crates/declass-boundary/rules/LICENSE.gitleaks "$out/LICENSE.gitleaks"
 cp crates/declass-boundary/rules/NOTICE "$out/NOTICE.gitleaks"
 cat >"$out/SOURCE.txt" <<INFO
-Corresponding Source for declass $version ($target)
+Corresponding Source for $product $version ($target)
 Commit: $commit
 Archive: declass-$version-source.tar.gz (distributed beside this binary)
 
@@ -185,9 +197,9 @@ are in vendor/; license notices are in vendor/ and licenses/third-party/.
 Install the Rust toolchain recorded in BUILDINFO.txt and the platform's C/C++
 build tools, then build without downloading Cargo dependencies:
 
-  DECLASS_RELEASE_BUILD=1 cargo build --release --frozen -p declass-cli --bin declass --target $target
+  DECLASS_RELEASE_BUILD=1 cargo build --release --frozen -p declass-cli --bin $product --target $target
 
-The binary is target/$target/release/declass. See tools/install.sh for installation.
+The binary is target/$target/release/$product. See docs/README.md for installation.
 Publish this source archive, LICENSE, NOTICE, LICENSES.md, LICENSE.gitleaks and
 NOTICE.gitleaks alongside the binary. Preserve their availability to recipients.
 INFO
@@ -208,6 +220,9 @@ fi
     cd "$out"
     sha256 "$binary" "declass-$version.cdx.json" BUILDINFO.txt LICENSE NOTICE LICENSES.md \
         LICENSE.gitleaks NOTICE.gitleaks "declass-$version-source.tar.gz" SOURCE.txt >SHA256SUMS
+    if [ "$product" = declass-enterprise ]; then
+        sha256 ENTERPRISE.json >>SHA256SUMS
+    fi
 )
 ssh-keygen -Y sign -f "$key" -n declass-release "$out/SHA256SUMS"
 [ -s "$out/SHA256SUMS.sig" ] || die "signing produced no signature"

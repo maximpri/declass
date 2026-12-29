@@ -1,5 +1,6 @@
 [package]
 name = "declass-cli"
+default-run = "declass"
 description = "Declass command-line interface"
 version.workspace = true
 authors.workspace = true
@@ -70,6 +71,10 @@ path = "src/lib.rs"
 [[bin]]
 name = "declass"
 path = "src/main.rs"
+
+[[bin]]
+name = "declass-enterprise"
+path = "src/enterprise_main.rs"
 
 # A program that embeds Declass through `main_with` (no test harness: the test
 # binary is itself that program; see the file).
